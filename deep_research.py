@@ -83,6 +83,22 @@ except Exception:  # pragma: no cover
 
 EmitFn = Callable[[dict], Awaitable[None]]
 
+# How many recent user messages feed the research query, and the hard cap on
+# the combined query length (the tail is kept so recent phrasing wins).
+_RECENT_USER_MSGS = 3
+_QUERY_CHAR_LIMIT = 2000
+
+
+def _err_brief(e: BaseException, limit: int = 200) -> str:
+    """Sanitize exception text for user-facing status events: class name plus
+    at most `limit` chars of the first line of the message -- never the full
+    traceback or multi-line internals."""
+    lines = str(e).strip().splitlines()
+    msg = lines[0] if lines else ""
+    if len(msg) > limit:
+        msg = msg[:limit] + "…"
+    return f"{type(e).__name__}: {msg}" if msg else type(e).__name__
+
 # Magnifying-glass icon shown on the toggle button.
 ICON = (
     "data:image/svg+xml;base64,"
@@ -275,7 +291,7 @@ class Filter:
                 await self._status(
                     emit, f'Round {round_idx + 1}: searching "{q}"', done=False
                 )
-                results = await self._search(request, engine, q)
+                results = await self._search(request, engine, q, emit=emit)
                 for r in results[: self.valves.RESULTS_PER_QUERY]:
                     url = r.get("link")
                     if not url or url in collected:
@@ -295,7 +311,7 @@ class Filter:
                     await self._status(
                         emit, f"Reading {len(to_fetch)} page(s)…", done=False
                     )
-                    texts = await self._fetch_pages(to_fetch)
+                    texts = await self._fetch_pages(to_fetch, emit=emit)
                     for u, txt in texts.items():
                         if txt:
                             collected[u]["content"] = txt[
@@ -553,26 +569,30 @@ class Filter:
         return out
 
     def _fallback_queries(self, query, n):
-        year = datetime.now().astimezone().year
-        queries = [
-            query,
-            f"{query} comparison and rankings",
-            f"{query} expert reviews",
-            f"{query} latest data {year - 1} {year}",
-            f"{query} pros and cons",
-            f"{query} criteria and methodology",
+        year = datetime.now().year
+        fmt = {"q": query, "year": year, "year_plus": year + 1}
+        templates = [
+            "{q}",
+            "{q} comparison and rankings",
+            "{q} expert reviews",
+            "{q} latest data {year} {year_plus}",
+            "{q} pros and cons",
+            "{q} criteria and methodology",
         ]
-        return queries[: max(1, n)]
+        return [t.format(**fmt) for t in templates[: max(1, n)]]
 
     # ------------------------------------------------------------------
     # Open WebUI internal calls
     # ------------------------------------------------------------------
-    async def _search(self, request, engine, query) -> list[dict]:
-        results = await self._invoke_search(request, engine, query)
+    async def _search(self, request, engine, query, emit=None) -> list[dict]:
+        results = await self._invoke_search(request, engine, query, emit=emit)
         if inspect.isawaitable(results):
             try:
                 results = await results
-            except Exception:
+            except Exception as e:
+                await self._status(
+                    emit, f"Search result handling failed: {_err_brief(e)}", done=False
+                )
                 return []
         out = []
         for r in results or []:
@@ -588,7 +608,7 @@ class Filter:
             )
         return out
 
-    async def _invoke_search(self, request, engine, query):
+    async def _invoke_search(self, request, engine, query, emit=None):
         """Call Open WebUI's search_web, tolerating sync/async and either the
         (request, engine, query) or (request, query) signature."""
         fn = _owui_search_web
@@ -601,11 +621,14 @@ class Filter:
             except TypeError:
                 # likely the wrong signature -> try the next arg pattern
                 continue
-            except Exception:
+            except Exception as e:
+                await self._status(
+                    emit, f"Web search failed for \"{query}\": {_err_brief(e)}", done=False
+                )
                 return []
         return []
 
-    async def _fetch_pages(self, urls: list[str]) -> dict[str, str]:
+    async def _fetch_pages(self, urls: list[str], emit=None) -> dict[str, str]:
         # Only Open WebUI's own loader: SSRF-checked, bounded concurrency, and
         # it parses pages off the event loop. If it fails we keep the search
         # snippets. The old raw-aiohttp fallback read whole files into memory
@@ -629,7 +652,10 @@ class Filter:
             docs = loader.aload()
             if inspect.isawaitable(docs):
                 docs = await docs
-        except Exception:
+        except Exception as e:
+            await self._status(
+                emit, f"Page fetching failed: {_err_brief(e)}", done=False
+            )
             return {}
         out: dict[str, str] = {}
         for d in docs:
@@ -657,7 +683,7 @@ class Filter:
             if inspect.isawaitable(resp):
                 resp = await resp
         except Exception as e:
-            self._last_complete_err = f"call raised {type(e).__name__}: {e}"
+            self._last_complete_err = f"call raised {_err_brief(e)}"
             return ""
         try:
             # Non-streaming dict response (OpenAI-shape OR Ollama-shape).
@@ -694,7 +720,7 @@ class Filter:
                     f"unrecognized response type {type(resp).__name__}"
                 )
         except Exception as e:
-            self._last_complete_err = f"parse raised {type(e).__name__}: {e}"
+            self._last_complete_err = f"parse raised {_err_brief(e)}"
             return ""
         return ""
 
@@ -825,7 +851,7 @@ class Filter:
                     self._last_engine_diag = "; ".join(diag)
                     return val
             except Exception as e:
-                diag.append(f"retrievalcfg_err={type(e).__name__}:{e}")
+                diag.append(f"retrievalcfg_err={_err_brief(e)}")
         else:
             diag.append("retrievalcfg_import=None")
 
@@ -838,7 +864,7 @@ class Filter:
                     self._last_engine_diag = "; ".join(diag)
                     return val
             except Exception as e:
-                diag.append(f"Config.get_err={type(e).__name__}:{e}")
+                diag.append(f"Config.get_err={_err_brief(e)}")
         else:
             diag.append("Config_import=None")
 
@@ -876,20 +902,31 @@ class Filter:
         return __user__
 
     def _latest_user_text(self, body) -> str:
+        # Combine the last _RECENT_USER_MSGS user messages (oldest first,
+        # space-joined) so multi-turn context feeds the research query; the
+        # combined text is capped at _QUERY_CHAR_LIMIT chars, keeping the tail.
         msgs = (body or {}).get("messages", [])
+        recent: list[str] = []
         for m in reversed(msgs):
+            if len(recent) >= _RECENT_USER_MSGS:
+                break
             if m.get("role") == "user":
                 c = m.get("content")
                 if isinstance(c, str):
-                    return c.strip()
-                if isinstance(c, list):
+                    text = c.strip()
+                elif isinstance(c, list):
                     parts = [
                         p.get("text", "")
                         for p in c
                         if isinstance(p, dict) and p.get("type") == "text"
                     ]
-                    return " ".join(parts).strip()
-        return ""
+                    text = " ".join(parts).strip()
+                else:
+                    continue
+                if text:
+                    recent.append(text)
+        joined = " ".join(recent)
+        return joined[-_QUERY_CHAR_LIMIT:] if joined else ""
 
     def _evidence_digest(self, collected) -> str:
         lines = []
@@ -908,12 +945,33 @@ class Filter:
             return json.loads(text)
         except Exception:
             pass
-        m = re.search(r"\{.*\}", text, re.DOTALL)
-        if m:
-            try:
-                return json.loads(m.group(0))
-            except Exception:
-                return {}
+        # Brace-balanced scan from the first '{' (string- and escape-aware)
+        # instead of a greedy regex that could span past the real object.
+        start = text.find("{")
+        if start >= 0:
+            depth = 0
+            in_str = False
+            esc = False
+            for i in range(start, len(text)):
+                ch = text[i]
+                if in_str:
+                    if esc:
+                        esc = False
+                    elif ch == "\\":
+                        esc = True
+                    elif ch == '"':
+                        in_str = False
+                elif ch == '"':
+                    in_str = True
+                elif ch == "{":
+                    depth += 1
+                elif ch == "}":
+                    depth -= 1
+                    if depth == 0:
+                        try:
+                            return json.loads(text[start : i + 1])
+                        except Exception:
+                            return {}
         return {}
 
     async def _stopped(self, chat_id, message_id) -> bool:
@@ -930,7 +988,9 @@ class Filter:
             chat = _OWUIChats.get_chat_by_id(chat_id)
             if inspect.isawaitable(chat):
                 chat = await chat
-            return chat is None
+            # Fail open: a missing chat row (temp/API chats never stored, or a
+            # race with delete) must NOT stop the research -- keep going.
+            return False
         except Exception:
             return False
 
