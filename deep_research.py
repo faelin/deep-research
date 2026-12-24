@@ -192,6 +192,38 @@ class Filter:
                 "dropped before loading, even when the allow list would pass them."
             ),
         )
+        SUBAGENT_ENABLED: bool = Field(
+            default=True,
+            description=(
+                "Have subagents independently review each collected source before "
+                "the final report is written, then aggregate their findings."
+            ),
+        ),
+        SUBAGENT_MAX: int = Field(
+            default=6,
+            description=(
+                "Maximum number of subagents to run in one research pass. One "
+                "subagent is assigned per source, up to this cap."
+            ),
+        ),
+        SUBAGENT_CONCURRENCY: int = Field(
+            default=3,
+            description="How many subagents may run in parallel.",
+        ),
+        SUBAGENT_MODEL: str = Field(
+            default="",
+            description=(
+                "Model id the subagents should use. Leave empty to use the same "
+                "model as the main research loop."
+            ),
+        ),
+        SUBAGENT_CHAR_LIMIT: int = Field(
+            default=2500,
+            description=(
+                "Per-subagent character cap: how much source text each subagent "
+                "reviews and how long the finding it writes back may be."
+            ),
+        ),
 
     def __init__(self):
         self.valves = self.Valves()
