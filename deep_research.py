@@ -396,6 +396,23 @@ class Filter:
 
         # ---- attach clickable citations ------------------------------
         sources = list(collected.items())
+
+        # ---- parallel subagents review each source independently ----
+        findings = []
+        if self.valves.SUBAGENT_ENABLED and sources:
+            await self._status(
+                emit,
+                f"Subagents reviewing {min(len(sources), max(1, int(self.valves.SUBAGENT_MAX or 1)))} source(s)…",
+                done=False,
+            )
+            findings = await self._run_subagents(
+                request, user_obj, model, query, plan, sources,
+                bail=bail_if_stopped,
+            )
+            await self._status(
+                emit, f"Subagents reviewed {len(findings)} source(s)", done=False
+            )
+
         if emit:
             for url, v in sources:
                 await emit(
@@ -410,7 +427,7 @@ class Filter:
                 )
 
         # ---- inject evidence so the selected model writes the report --
-        body = self._inject_research(body, query, plan, sources)
+        body = self._inject_research(body, query, plan, sources, findings=findings)
         await self._status(
             emit, f"Research done - {len(sources)} sources. Writing answer…", done=True
         )
