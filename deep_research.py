@@ -85,6 +85,16 @@ try:
 except Exception:  # pragma: no cover
     _owui_get_retrieval_config = None
 
+# Open WebUI's native subagent-assignment system (open_webui.utils.subagents).
+# `delegate` spawns a real internal chat per delegation, subject to the admin's
+# subagent limits (Admin → Settings → Subagents). Feature-detected: older
+# Open WebUI versions ship no such module, in which case the plugin falls back
+# to plain completion calls for its per-source reviews.
+try:
+    from open_webui.utils.subagents import delegate as _owui_delegate
+except Exception:  # pragma: no cover
+    _owui_delegate = None
+
 
 EmitFn = Callable[[dict], Awaitable[None]]
 
