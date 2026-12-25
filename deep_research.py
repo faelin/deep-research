@@ -1080,40 +1080,6 @@ class Filter:
     def _csv_hosts(raw: str) -> set[str]:
         return {h.strip().lower() for h in (raw or "").split(",") if h.strip()}
 
-    def _host_allowed(self, host) -> bool:
-        # Defence in depth: the core loader is SSRF-checked, but this plugin
-        # decides which URLs to hand it, so refuse obviously internal hosts
-        # here too -- the URL_ALLOW_LIST valve must never be able to point
-        # research at private networks.
-        #
-        # SSRF limits of this check: it only inspects the literal hostname --
-        # it does not resolve DNS, so it cannot catch names that RESOLVE to
-        # internal ranges (e.g. *.internal, *.local, or cloud metadata
-        # hostnames), and it cannot defend against DNS rebinding, where a
-        # public name flips to a private address after the check. Those rely
-        # on the core loader's own SSRF check at fetch time -- which is why
-        # this filter must stay additive, never the only gate.
-        h = (host or "").strip().lower().strip("[]")
-        if not h or h == "localhost" or h.endswith(".localhost"):
-            return False
-        try:
-            ip = ipaddress.ip_address(h)
-            return not (
-                ip.is_private
-                or ip.is_loopback
-                or ip.is_link_local
-                or ip.is_reserved
-            )
-        except ValueError:
-            pass
-        deny = self._csv_hosts(self.valves.URL_DENY_LIST)
-        if any(h == d or h.endswith("." + d) for d in deny):
-            return False
-        allow = self._csv_hosts(self.valves.URL_ALLOW_LIST)
-        if allow:
-            return any(h == a or h.endswith("." + a) for a in allow)
-        return True
-
     def _url_block_reason(self, url) -> str:
         """Single source of truth for the URL policy. Returns a short,
         end-user-facing reason why the allow/deny gate rejected the URL, or
@@ -1121,35 +1087,46 @@ class Filter:
         inlet collection gate that goes through it) route through here, so
         the deny/allow logic lives in exactly one place and cannot drift.
         Never raises: an unexpected parse failure fails closed with a generic
-        reason."""
+        reason.
+
+        Defence in depth: the core loader is SSRF-checked, but this plugin
+        decides which URLs to hand it, so obviously internal hosts are
+        refused here too -- the URL_ALLOW_LIST valve must never be able to
+        point research at private networks.
+
+        SSRF limits of this check: it only inspects the literal hostname --
+        it does not resolve DNS, so it cannot catch names that RESOLVE to
+        internal ranges (e.g. *.internal, *.local, or cloud metadata
+        hostnames), and it cannot defend against DNS rebinding, where a
+        public name flips to a private address after the check. Those rely
+        on the core loader's own SSRF check at fetch time -- which is why
+        this filter must stay additive, never the only gate."""
         try:
             p = urlparse(str(url))
         except Exception:
             return "it was blocked by URL_ALLOW_LIST/URL_DENY_LIST"
         if p.scheme not in ("http", "https"):
             return "it is not an http(s) URL"
-        if not self._host_allowed(p.hostname):
-            h = (p.hostname or "").strip().lower().strip("[]")
-            if not h or h == "localhost" or h.endswith(".localhost"):
-                return "it is an internal host"
-            try:
-                ip = ipaddress.ip_address(h)
-                if (
-                    ip.is_private
-                    or ip.is_loopback
-                    or ip.is_link_local
-                    or ip.is_reserved
-                ):
-                    return "it is a private/internal address"
-            except ValueError:
-                pass
-            deny = self._csv_hosts(self.valves.URL_DENY_LIST)
-            if any(h == d or h.endswith("." + d) for d in deny):
-                return "it is in URL_DENY_LIST"
-            allow = self._csv_hosts(self.valves.URL_ALLOW_LIST)
-            if allow and not any(h == a or h.endswith("." + a) for a in allow):
-                return "it is not in URL_ALLOW_LIST"
-            return "it was blocked by the URL policy"
+        h = (p.hostname or "").strip().lower().strip("[]")
+        if not h or h == "localhost" or h.endswith(".localhost"):
+            return "it is an internal host"
+        try:
+            ip = ipaddress.ip_address(h)
+            if (
+                ip.is_private
+                or ip.is_loopback
+                or ip.is_link_local
+                or ip.is_reserved
+            ):
+                return "it is a private/internal address"
+        except ValueError:
+            pass
+        deny = self._csv_hosts(self.valves.URL_DENY_LIST)
+        if any(h == d or h.endswith("." + d) for d in deny):
+            return "it is in URL_DENY_LIST"
+        allow = self._csv_hosts(self.valves.URL_ALLOW_LIST)
+        if allow and not any(h == a or h.endswith("." + a) for a in allow):
+            return "it is not in URL_ALLOW_LIST"
         return ""
 
     def _url_allowed(self, url) -> bool:
