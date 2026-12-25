@@ -85,7 +85,7 @@ import json
 import re
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 from pydantic import BaseModel, Field
 
@@ -189,6 +189,17 @@ _complete_error_ctx: contextvars.ContextVar[str] = contextvars.ContextVar(
 # status line; beyond this, only the aggregate count is reported so the
 # status stream stays readable when an allow list blocks most results.
 _MAX_BLOCKED_URL_SHOWN = 5
+# Fallback when Open WebUI's blob codec is not importable.
+_owui_blob_digest = None
+# Open WebUI can hand back citation-redirect links ("/go/v1/<token>")
+# instead of the destination URL, depending on the configured search
+# engine. Those must be resolved to a real absolute URL BEFORE the
+# policy gate, or the gate fails closed and every source is dropped.
+# The probe never downloads the target page: it follows redirects only
+# far enough to read the final URL, bounded by a short timeout.
+_GO_LINK_MARKER = "/go/"
+_GO_RESOLVE_TIMEOUT_SECONDS = 15.0
+_GO_RESOLVE_MAX_REDIRECTS = 5
 
 
 def _err_brief(e: BaseException, limit: int = 200) -> str:
@@ -504,6 +515,10 @@ class Filter:
         plan = ""
         # URLs dropped by the allow/deny gate, in order (deduplicated).
         blocked_search_results: list[str] = []
+        # Citation-redirect links (/go/v1/<token>) resolved to real URLs,
+        # in order. These are admitted through the normal policy gate and
+        # surface as citations, never as extra research links.
+        resolved_go_links: list[str] = []
 
         # ---- iterate: each round the model THINKS, then searches ------
         for round_idx in range(self.valves.MAX_ITERATIONS):
@@ -573,6 +588,18 @@ class Filter:
                         url = r.get("link")
                         if not url or url in collected:
                             continue
+                        if self._is_go_link(url):
+                            # Open WebUI handed back a citation-redirect
+                            # link instead of a real URL. Resolve it to
+                            # the destination BEFORE gating; unresolvable
+                            # links are dropped silently (the title and
+                            # snippet still inform the research).
+                            resolved = await self._resolve_go_link(url, request)
+                            if not resolved:
+                                continue
+                            url = resolved
+                            if url not in resolved_go_links:
+                                resolved_go_links.append(url)
                         if not self._url_allowed(url):
                             # Gate at collection time, not just at fetch time, so
                             # URL_ALLOW_LIST/URL_DENY_LIST also exclude sources
@@ -619,6 +646,15 @@ class Filter:
                         emit,
                         f"Skipped {hidden} more search result(s): internal or "
                         "blocked by URL_ALLOW_LIST/URL_DENY_LIST",
+                        done=False,
+                    )
+                if resolved_go_links:
+                    # Resolved citation links are reported once, as a
+                    # count -- they are admitted through the same gate
+                    # as every other source, so no per-URL noise.
+                    await self._status(
+                        emit,
+                        f"Resolved {len(resolved_go_links)} redirect link(s) to real sources",
                         done=False,
                     )
                 await self._status(
@@ -1108,6 +1144,143 @@ class Filter:
     @staticmethod
     def _csv_hosts(raw: str) -> set[str]:
         return {h.strip().lower() for h in (raw or "").split(",") if h.strip()}
+
+    def _is_go_link(self, url: str) -> bool:
+        # True for Open WebUI citation-redirect links: an absolute or
+        # relative URL whose path carries the /go/ marker, or a bare
+        # relative path of that shape. Everything else is left alone.
+        if not isinstance(url, str) or not url:
+            return False
+        try:
+            p = urlparse(url)
+        except Exception:
+            return False
+        if p.scheme in ("http", "https"):
+            return _GO_LINK_MARKER in (p.path or "")
+        return url.startswith(_GO_LINK_MARKER)
+
+    def _base_origin(self, request) -> str:
+        # Best-effort origin of the Open WebUI instance serving this
+        # request ("scheme://host[:port]"), derived from the request
+        # object itself. Returns "" when it cannot be determined --
+        # callers then fall back to resolving without an origin.
+        for attr in ("base_url", "url"):
+            try:
+                u = getattr(request, attr, None)
+            except Exception:
+                u = None
+            try:
+                s = str(u) if u is not None else ""
+            except Exception:
+                s = ""
+            if not s:
+                continue
+            try:
+                p = urlparse(s)
+            except Exception:
+                continue
+            if p.scheme and p.netloc:
+                return f"{p.scheme}://{p.netloc}"
+        return ""
+
+    def _decode_go_token(self, url: str) -> str:
+        # Try Open WebUI's own blob codec to turn /go/v1/<token> into the
+        # destination URL without any network round trip. Returns "" when
+        # the codec is unavailable, the token does not decode, or the
+        # decoded value is not an http(s) URL (never trust decoded data
+        # beyond its shape -- the policy gate still re-checks it).
+        if _owui_blob_digest is None or not self._is_go_link(url):
+            return ""
+        try:
+            p = urlparse(url)
+        except Exception:
+            return ""
+        # Tokens live after the /go/ marker; take everything following it.
+        idx = (p.path or "").find("/go/")
+        token = p.path[idx + len("/go/"):] if idx >= 0 else ""
+        token = token.strip("/")
+        if not token:
+            return ""
+        try:
+            got = _owui_blob_digest("decode", token)
+        except Exception:
+            return ""
+        got = str(got or "").strip()
+        if got.startswith("http://") or got.startswith("https://"):
+            return got
+        return ""
+
+    async def _resolve_go_link(self, url: str, request=None) -> str:
+        # Resolve an Open WebUI citation-redirect link (/go/v1/<token>) to
+        # the absolute destination URL, or "" when it cannot be resolved.
+        #
+        # Resolution order, cheapest first:
+        #   1. Open WebUI's own blob codec (local, no network).
+        #   2. An HTTP redirect probe against the instance origin, reading
+        #      the final URL WITHOUT downloading the target page body.
+        # The result is NOT trusted here: the caller re-applies the URL
+        # policy gate (_url_block_reason) to whatever comes back, so a
+        # resolved link can never bypass URL_ALLOW_LIST/URL_DENY_LIST or
+        # point research at internal hosts.
+        if not self._is_go_link(url):
+            return ""
+        got = self._decode_go_token(url)
+        if got:
+            return got
+        origin = self._base_origin(request)
+        if not origin:
+            return ""
+        absolute = urljoin(origin + "/", url.lstrip("/"))
+        return await self._probe_redirect(absolute)
+
+    async def _probe_redirect(self, absolute_url: str) -> str:
+        # Follow redirects with a tiny GET and return the final URL, without
+        # ever reading the response body. Returns "" on any failure. Only
+        # ever called for links the caller has already identified as
+        # citation redirects, and the result is re-gated by the caller.
+        try:
+            import urllib.error
+            import urllib.request
+
+            req = urllib.request.Request(
+                absolute_url, method="GET",
+                headers={"User-Agent": "deep-research-filter"},
+            )
+
+            class _NoRedirect(urllib.request.HTTPRedirectHandler):
+                # Allow only a bounded number of hops before giving up.
+                def __init__(self):
+                    self.hops = 0
+
+                def redirect_request(self, req, fp, code, msg, headers, newurl):
+                    self.hops += 1
+                    if self.hops > _GO_RESOLVE_MAX_REDIRECTS:
+                        raise urllib.error.HTTPError(
+                            newurl, code, "too many redirects", headers, fp
+                        )
+                    return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+            opener = urllib.request.build_opener(_NoRedirect())
+            final_url = absolute_url
+
+            def _run():
+                nonlocal final_url
+                with opener.open(req, timeout=_GO_RESOLVE_TIMEOUT_SECONDS) as resp:
+                    # Never read the body: the URL alone is the evidence.
+                    final_url = resp.geturl()
+
+            await asyncio.wait_for(
+                asyncio.to_thread(_run), timeout=_GO_RESOLVE_TIMEOUT_SECONDS
+            )
+        except Exception:
+            return ""
+        try:
+            p = urlparse(final_url)
+        except Exception:
+            return ""
+        if p.scheme in ("http", "https"):
+            return final_url
+        return ""
 
     def _url_block_reason(self, url) -> str:
         """Single source of truth for the URL policy. Returns a short,
