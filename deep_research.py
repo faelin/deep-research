@@ -95,6 +95,13 @@ try:
 except Exception:  # pragma: no cover
     _owui_delegate = None
 
+# Native saved-chat id test. `delegate` hard-fails on a temporary/local chat id,
+# so the plugin needs this exact predicate to route around it. Feature-detected.
+try:
+    from open_webui.utils.chat_id import is_saved_chat_id as _owui_is_saved_chat_id
+except Exception:  # pragma: no cover
+    _owui_is_saved_chat_id = None
+
 
 EmitFn = Callable[[dict], Awaitable[None]]
 
