@@ -1314,6 +1314,13 @@ class Filter:
             return resp["content"]
         return ""
 
+    def _summary_char_limit(self) -> int:
+        """Effective per-summary character cap: SUMMARY_CHAR_LIMIT clamped to a
+        floor of 200, with a 2500 fallback when the valve is unset. Both
+        consumers (the compact-summary step and the subagent read-in slice)
+        read the clamp here so they can never drift apart."""
+        return max(200, int(self.valves.SUMMARY_CHAR_LIMIT or 2500))
+
     async def _summarize_findings(self, request, user, model, findings, emit=None):
         """Compress the subagents' full per-source findings into ONE compact
         summary before the main report is written.
@@ -1331,7 +1338,7 @@ class Filter:
         items = [it for it in items if it[2]]
         if not items:
             return ""
-        char_limit = max(200, int(v.SUMMARY_CHAR_LIMIT or 2500))
+        char_limit = self._summary_char_limit()
         summary_model = (v.SUMMARY_MODEL or "").strip() or model
         # Assemble the full report the summary model must compress: one
         # attributed section per finding, so the summary can keep claims tied
@@ -1412,7 +1419,7 @@ class Filter:
         # Per-source input bound: SUMMARY_CHAR_LIMIT caps the final summary, not the
         # per-source text, so raw source text still gets a sane read-in slice (the
         # subagent instruction itself keeps each finding to ~400 words).
-        char_limit = max(200, int(v.SUMMARY_CHAR_LIMIT or 2500))
+        char_limit = self._summary_char_limit()
         date_prefix = self._current_date_prefix()
 
         native = None
