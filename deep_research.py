@@ -265,6 +265,19 @@ class Filter:
     ) -> dict:
         emit = __event_emitter__
 
+        # Recursion guard: Open WebUI's native subagent delegation
+        # (open_webui.utils.subagents.delegate) spawns real child chats that
+        # inherit the parent chat's filter_ids, so this filter would otherwise
+        # re-trigger the whole research loop inside every delegated subagent.
+        # The chat-completion route tags those chats with metadata
+        # {'subagent': True, 'internal': True}; when that tag is present we
+        # are inside a delegated subagent chat and must pass through untouched.
+        # (The plugin's own _complete_text calls send no filter_ids and are
+        # already recursion-safe.)
+        meta = __metadata__ or {}
+        if meta.get("subagent") or meta.get("internal"):
+            return body
+
         if _owui_search_web is None or _owui_chat is None:
             await self._status(
                 emit, "Deep Research: Open WebUI internals not found", done=True
