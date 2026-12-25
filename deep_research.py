@@ -145,6 +145,11 @@ _QUERY_CHAR_LIMIT = 2000
 # (S1): sources are appended in order until this budget is exhausted, then the
 # rest are dropped and the drop is reported in the visible evidence block.
 MAX_INJECTED_CHARS = 40000
+# Upper bounds for the two outbound waits so a stalled fetch or completion
+# cannot hang the whole loop. Generous on purpose: a slow but successful
+# response beats an abandoned one.
+_FETCH_TIMEOUT_SECONDS = 60.0
+_COMPLETE_TIMEOUT_SECONDS = 300.0
 
 
 def _err_brief(e: BaseException, limit: int = 200) -> str:
@@ -1049,7 +1054,14 @@ class Filter:
                 loader = await loader
             docs = loader.aload()
             if inspect.isawaitable(docs):
-                docs = await docs
+                docs = await asyncio.wait_for(docs, timeout=_FETCH_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            await self._status(
+                emit,
+                f"Page fetching timed out after {_FETCH_TIMEOUT_SECONDS:.0f}s",
+                done=False,
+            )
+            return {}
         except Exception as e:
             await self._status(
                 emit, f"Page fetching failed: {_err_brief(e)}", done=False
@@ -1084,7 +1096,10 @@ class Filter:
             else:
                 resp = _owui_chat(request, form, user)
             if inspect.isawaitable(resp):
-                resp = await resp
+                resp = await asyncio.wait_for(resp, timeout=_COMPLETE_TIMEOUT_SECONDS)
+        except asyncio.TimeoutError:
+            self._last_complete_err = f"call timed out after {_COMPLETE_TIMEOUT_SECONDS:.0f}s"
+            return ""
         except Exception as e:
             self._last_complete_err = f"call raised {_err_brief(e)}"
             return ""
@@ -1098,6 +1113,22 @@ class Filter:
             body_iter = getattr(resp, "body_iterator", None)
             if body_iter is not None:
                 acc = []
+                # Deadline across the whole stream: one stalled chunk must
+                # not hold the loop hostage forever.
+                async with asyncio.timeout(_COMPLETE_TIMEOUT_SECONDS):
+                    async for raw in body_iter:
+                        chunk = raw.decode() if isinstance(raw, (bytes, bytearray)) else raw
+                        for line in chunk.splitlines():
+                            line = line.strip()
+                            if line.startswith("data:"):
+                                data = line[len("data:") :].strip()
+                                if data and data != "[DONE]":
+                                    try:
+                                        piece = self._extract_content(json.loads(data))
+                                        if piece:
+                                            acc.append(piece)
+                                    except Exception:
+                                        pass
                 return "".join(acc)
 
             # Nothing usable -- record the shape so the diagnostic can show it.
