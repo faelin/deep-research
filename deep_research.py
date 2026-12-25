@@ -72,6 +72,7 @@ import json
 import re
 from datetime import datetime
 from typing import Any, Awaitable, Callable, Optional
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
@@ -1083,15 +1084,20 @@ class Filter:
         return True
 
     def _url_block_reason(self, url) -> str:
-        """Short, end-user-facing reason why the allow/deny gate rejected a
-        URL (mirrors the checks in _url_allowed/_host_allowed). Never raises:
-        any unexpected failure falls back to a generic reason."""
+        """Single source of truth for the URL policy. Returns a short,
+        end-user-facing reason why the allow/deny gate rejected the URL, or
+        "" when it is allowed. All admission checks (_url_allowed, and the
+        inlet collection gate that goes through it) route through here, so
+        the deny/allow logic lives in exactly one place and cannot drift.
+        Never raises: an unexpected parse failure fails closed with a generic
+        reason."""
         try:
-            from urllib.parse import urlparse
-
             p = urlparse(str(url))
-            if p.scheme not in ("http", "https"):
-                return "it is not an http(s) URL"
+        except Exception:
+            return "it was blocked by URL_ALLOW_LIST/URL_DENY_LIST"
+        if p.scheme not in ("http", "https"):
+            return "it is not an http(s) URL"
+        if not self._host_allowed(p.hostname):
             h = (p.hostname or "").strip().lower().strip("[]")
             if not h or h == "localhost" or h.endswith(".localhost"):
                 return "it is an internal host"
@@ -1113,21 +1119,13 @@ class Filter:
             if allow and not any(h == a or h.endswith("." + a) for a in allow):
                 return "it is not in URL_ALLOW_LIST"
             return "it was blocked by the URL policy"
-        except Exception:
-            return "it was blocked by URL_ALLOW_LIST/URL_DENY_LIST"
+        return ""
 
     def _url_allowed(self, url) -> bool:
-        # Instance method on purpose: it reads the operator's deny/allow
-        # valves, which exist on the instance (self.valves), not the class.
-        try:
-            from urllib.parse import urlparse
-
-            p = urlparse(str(url))
-            if p.scheme not in ("http", "https"):
-                return False
-            return self._host_allowed(p.hostname)
-        except Exception:
-            return False
+        # Thin wrapper over the single policy implementation, so every caller
+        # applies exactly the same rules. Instance method on purpose: the
+        # policy reads the operator's deny/allow valves from self.valves.
+        return self._url_block_reason(url) == ""
 
     async def _fetch_pages(self, urls: list[str], emit=None) -> dict[str, str]:
         # Drop internal/loopback/private hosts before anything is loaded, and
@@ -1539,10 +1537,17 @@ class Filter:
 
         tasks = [asyncio.ensure_future(review(url, src)) for url, src in chosen]
         findings = await asyncio.gather(*tasks, return_exceptions=True)
+        # A review that raised would otherwise discard every sibling finding:
+        # gather(return_exceptions=True) already collected them, so turn a lone
+        # failure into an empty finding (counted by the fail-limit recount
+        # below) and only let cancellation propagate.
         results = []
         for r in findings:
-            if isinstance(r, BaseException):
+            if isinstance(r, asyncio.CancelledError):
                 raise r
+            if isinstance(r, BaseException):
+                url, src = chosen[len(results)]
+                r = {"url": url, "title": src.get("title") or url, "finding": "", "error": _err_brief(r)}
             results.append(r)
         findings = results
         # post-loop recount: reviews that produced nothing usable
