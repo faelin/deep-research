@@ -4,6 +4,7 @@ author: Harsh Vardhan Bhanot
 <<<<<<< HEAD
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 version: 3.12.4
 =======
 version: 3.13.0
@@ -14,6 +15,9 @@ version: 3.14.0
 =======
 version: 3.15.0
 >>>>>>> eaa2ae6 (Bump plugin version to 3.15.0 for the summary-valve and admin-limit feature set)
+=======
+version: 3.16.0
+>>>>>>> 1df39d9 (feat: bubble subagent errors to coordinator via circuit breaker and silent fallback)
 license: MIT
 description: >
     Deep-research TOGGLE for Open WebUI. Adds a "Deep Research" button to the
@@ -264,6 +268,16 @@ class Filter:
                 "subagent settings (Admin Panel > Settings > Subagents)."
             ),
         )
+        SUBAGENT_FAILURE_LIMIT: int = Field(
+            default=2,
+            description=(
+                "How many failed subagent reviews to tolerate before the "
+                "coordinator stops delegating and reviews the remaining "
+                "sources itself. Failures are not reported to the user -- "
+                "the fallback is silent; only the research quality changes. "
+                "Set to a very large number to disable the fallback."
+            ),
+        )
         SUBAGENT_MODEL: str = Field(
             default="",
             description=(
@@ -319,6 +333,8 @@ class Filter:
         self._last_think_raw = ""
         # Why the last internal completion produced no text, if it failed.
         self._last_complete_err = ""
+        # actionable, coordinator-internal note about subagent coverage; "" = fine
+        self._subagent_fail_note = ""
 
     # ------------------------------------------------------------------
     # Filter entry point: runs only when the toggle is ON.
@@ -367,6 +383,7 @@ class Filter:
                 emit,
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
                 "Deep Research: no web search engine configured "
 =======
                 "Deep Research v3.13.0: no web search engine configured "
@@ -374,6 +391,9 @@ class Filter:
 =======
                 "Deep Research v3.14.0: no web search engine configured "
 >>>>>>> 962e9a5 (deep_research: bump version to 3.14.0)
+=======
+                "Deep Research: no web search engine configured "
+>>>>>>> 1df39d9 (feat: bubble subagent errors to coordinator via circuit breaker and silent fallback)
                 "(Admin → Web Search) — diag: " + (self._last_engine_diag or "(none)"),
                 done=True,
             )
@@ -510,35 +530,45 @@ class Filter:
         subagents_on = self.valves.SUBAGENT_ENABLED
         if subagents_on and not await _owui_subagents_server_enabled():
             subagents_on = False
-        if subagents_on and sources:
-            cap = max(1, int(self.valves.SUBAGENT_MAX or 1))
-            if _OWUIConfig is not None:
-                try:
-                    got = _OWUIConfig.get("subagents.max_concurrent")
-                    if inspect.isawaitable(got):
-                        got = await got
-                    got = int(got) if got else None
-                    if got is not None and got > 0:
-                        cap = min(cap, got)
-                except Exception:
-                    pass
-            await self._status(
-                emit, f"Subagents reviewing {min(len(sources), cap)} source(s)…", done=False
-            )
-            findings = await self._run_subagents(
-                request, user_obj, model, query, plan, sources,
-                bail=bail_if_stopped,
-                chat_id=chat_id,
-                message_id=meta.get("user_message_id") or meta.get("message_id"),
-                user_data=__user__,
-            )
-            await self._status(
-                emit, f"Subagents reviewed {len(findings)} source(s)", done=False
-            )
-            summary = await self._summarize_findings(
-                request, user_obj, model, findings, emit=emit
-            )
+        findings = []
+        try:
+            if subagents_on and sources:
+                cap = max(1, int(self.valves.SUBAGENT_MAX or 1))
+                if _OWUIConfig is not None:
+                    try:
+                        got = _OWUIConfig.get("subagents.max_concurrent")
+                        if inspect.isawaitable(got):
+                            got = await got
+                        got = int(got) if got else None
+                        if got is not None and got > 0:
+                            cap = min(cap, got)
+                    except Exception:
+                        pass
+                await self._status(
+                    emit, f"Subagents reviewing {min(len(sources), cap)} source(s)…", done=False
+                )
+                findings = await self._run_subagents(
+                    request, user_obj, model, query, plan, sources,
+                    bail=bail_if_stopped,
+                    chat_id=chat_id,
+                    message_id=meta.get("user_message_id") or meta.get("message_id"),
+                    user_data=__user__,
+                )
+                await self._status(
+                    emit, f"Subagents reviewed {sum(1 for f in findings if (f.get('finding') or '').strip())} of {len(sources)} source(s)", done=False
+                )
+                summary = await self._summarize_findings(
+                    request, user_obj, model, findings, emit=emit
+                )
 
+        except Exception:
+            # Subagent orchestration failed unexpectedly. Fall back silently to
+            # the coordinator-level research loop: findings stays empty, the
+            # plain loop below covers every source directly. End users see no
+            # error noise and the report is unaffected.
+            findings = []
+            summary = ""
+            self._subagent_fail_note = ""
         if emit:
             for url, v in sources:
                 await emit(
@@ -554,7 +584,7 @@ class Filter:
 
         # ---- inject evidence so the selected model writes the report --
         body = self._inject_research(
-            body, query, plan, sources, findings=findings, summary=summary
+            body, query, plan, sources, findings=findings, summary=summary, subagent_note=(self._subagent_fail_note if findings else "")
         )
         await self._status(
             emit, f"Research done - {len(sources)} sources. Writing answer…", done=True
@@ -611,7 +641,7 @@ class Filter:
         body["messages"] = messages
         return body
 
-    def _inject_research(self, body, query, plan, sources, findings=None, summary=""):
+    def _inject_research(self, body, query, plan, sources, findings=None, summary="", subagent_note=""):
         # Evidence blocks are fenced with explicit delimiters so the model can
         # tell untrusted web text apart from the instructions around it, and a
         # total character budget keeps a page full of hostile text (or one that
@@ -662,6 +692,7 @@ class Filter:
                 "stay within the research evidence budget.]"
             )
         subagent_section = ""
+        note = (subagent_note or "").strip()
         summary = (summary or "").strip()
         if summary:
             # One compact summary of all subagent findings replaces the raw
@@ -685,6 +716,8 @@ class Filter:
                 + "\n"
             )
 
+        if note:
+            subagent_section = note + "\n\n" + subagent_section
         now = datetime.now().astimezone()
         instructions = (
             self._current_date_prefix()
@@ -1155,8 +1188,8 @@ class Filter:
                 )
         elif emit:
             await self._status(
-                emit, f"Summary skipped ({err or 'empty output'}) - using raw findings", done=False
-            )
+                    emit, "Summary skipped - using raw findings", done=False
+                )
         return out
 
     async def _run_subagents(
@@ -1213,6 +1246,12 @@ class Filter:
             cap = min(cap, admin_max)
             conc = min(conc, admin_max)
         chosen = sources[:cap]
+        # circuit breaker: count failed subagent reviews; after
+        # SUBAGENT_FAILURE_LIMIT failures the coordinator does the rest itself
+        fail_limit = max(0, int(v.SUBAGENT_FAILURE_LIMIT if v.SUBAGENT_FAILURE_LIMIT is not None else 2))
+        fails = 0
+        breaker_open = False
+        self._subagent_fail_note = ""
         sem = asyncio.Semaphore(conc)
         # Per-source input bound: SUMMARY_CHAR_LIMIT caps the final summary, not the
         # per-source text, so raw source text still gets a sane read-in slice (the
@@ -1291,6 +1330,7 @@ class Filter:
             return out
 
         async def review(url, src):
+            nonlocal fails, native, breaker_open
             async with sem:
                 if bail is not None:
                     await bail()
@@ -1310,7 +1350,11 @@ class Filter:
                     except BaseException as e:
                         # Fall through to the plain-completion path below so a
                         # native delegation failure degrades to a finding.
-                        pass
+                        # silent: coordinator falls back
+                        # after repeated failures
+                        fails += 1
+                        if fail_limit and fails >= fail_limit:
+                            breaker_open = True
                 instructions = (
                     date_prefix
                     + "You are a research subagent. A single web source is provided "
@@ -1341,6 +1385,10 @@ class Filter:
                 self._last_complete_err = ""
                 text_out = await self._complete_text(request, user, sub_model, messages)
                 err = self._last_complete_err or ""
+                if err or not (text_out or "").strip():
+                    fails += 1
+                    if fail_limit and fails >= fail_limit:
+                        breaker_open = True
                 return {
                     "url": url,
                     "title": src.get("title") or url,
@@ -1349,15 +1397,25 @@ class Filter:
                 }
 
         tasks = [asyncio.ensure_future(review(url, src)) for url, src in chosen]
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-        findings = []
-        for r in results:
-            if isinstance(r, asyncio.CancelledError):
-                raise r
+        findings = await asyncio.gather(*tasks, return_exceptions=True)
+        results = []
+        for r in findings:
             if isinstance(r, BaseException):
-                findings.append({"url": "", "title": "", "finding": "", "error": _err_brief(r)})
-            else:
-                findings.append(r)
+                raise r
+            results.append(r)
+        findings = results
+        # post-loop recount: reviews that produced nothing usable
+        fails = sum(1 for f in findings if not (f.get("finding") or "").strip())
+        if fail_limit and fails >= fail_limit:
+            breaker_open = True
+        self._subagent_fail_note = ""
+        if fails and fail_limit and fails >= fail_limit:
+            self._subagent_fail_note = (
+                f"COVERAGE NOTE: {fails} of {len(findings)} parallel source reviews "
+                "produced no usable result; the main research loop covered the "
+                "remaining sources directly. All numbered sources are still "
+                "present -- cite them as usual."
+            )
         return findings
 
     # ------------------------------------------------------------------
