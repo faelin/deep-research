@@ -1828,14 +1828,18 @@ class Filter:
             return json.loads(text)
         except Exception:
             pass
-        # Brace-balanced scan from the first '{' (string- and escape-aware)
-        # instead of a greedy regex that could span past the real object.
-        start = text.find("{")
-        if start >= 0:
+        # Brace-balanced scan (string- and escape-aware) instead of a greedy
+        # regex that could span past the real object. If the first balanced
+        # object fails to parse, resume from the NEXT '{' after that span
+        # rather than giving up: the model may have emitted commentary or a
+        # truncated first object before a valid one.
+        pos = text.find("{")
+        while pos >= 0:
             depth = 0
             in_str = False
             esc = False
-            for i in range(start, len(text)):
+            end = -1
+            for i in range(pos, len(text)):
                 ch = text[i]
                 if in_str:
                     if esc:
@@ -1851,10 +1855,18 @@ class Filter:
                 elif ch == "}":
                     depth -= 1
                     if depth == 0:
-                        try:
-                            return json.loads(text[start : i + 1])
-                        except Exception:
-                            return {}
+                        end = i
+                        break
+            if end >= 0:
+                try:
+                    return json.loads(text[pos : end + 1])
+                except Exception:
+                    # This balanced object didn't parse -- try the next one.
+                    pos = text.find("{", end + 1)
+                    continue
+            else:
+                # Unbalanced tail: no more complete objects to try.
+                break
         return {}
 
     async def _stopped(self, chat_id, message_id) -> bool:
