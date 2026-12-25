@@ -1228,16 +1228,10 @@ class Filter:
                 if not uid or not saved_ok:
                     native = None
                 else:
-                    enabled = True
-                    if _OWUIConfig is not None:
-                        try:
-                            got = _OWUIConfig.get("subagents.enable", True)
-                            if inspect.isawaitable(got):
-                                got = await got
-                            enabled = bool(got)
-                        except Exception:
-                            enabled = False
-                    if enabled:
+                    # Server-level kill switch: same source of truth as the
+                    # inlet gate (_owui_subagents_server_enabled), kept as a
+                    # belt-and-braces check if this path is reached directly.
+                    if await _owui_subagents_server_enabled():
                         native = True
             except Exception:
                 native = None
