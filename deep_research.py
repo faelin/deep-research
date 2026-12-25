@@ -28,6 +28,7 @@ author: Faelin Landy
 <<<<<<< HEAD
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 version: 3.17.1
 >>>>>>> 69908e8 (v3.17.1: SSE stream timeout labeled correctly; drop dead code; document fail-open stop watch)
 =======
@@ -39,6 +40,9 @@ version: 3.17.3
 =======
 version: 3.17.4
 >>>>>>> bbb4ed2 (feat: EVIDENCE_CHAR_BUDGET valve caps the digest; cap shown past-queries (v3.17.4))
+=======
+version: 3.17.5
+>>>>>>> 875934e (chore: bump version to 3.17.5)
 license: MIT
 description: >
     Deep-research TOGGLE for Open WebUI. Adds a "Deep Research" button to the
