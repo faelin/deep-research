@@ -751,6 +751,12 @@ class Filter:
         used = 0
         dropped = 0
         f_dropped = 0
+        # Normalize the summary BEFORE the budget runs: when the compact
+        # summary replaces the raw finding blocks, those blocks are never
+        # shown, so they must not consume the injection budget -- otherwise
+        # they would squeeze out the numbered sources that ARE shown.
+        summary = (summary or "").strip()
+        charge_findings = not summary
         if findings:
             for n, f in enumerate(findings, 1):
                 text = (f.get("finding") or "").strip()
@@ -766,11 +772,12 @@ class Filter:
                     f"{text}\n"
                     f"<<<END SUBAGENT FINDING {n}>>>"
                 )
-                if used + len(block) + 2 > MAX_INJECTED_CHARS:
-                    f_dropped += 1
-                    continue
+                if charge_findings:
+                    if used + len(block) + 2 > MAX_INJECTED_CHARS:
+                        f_dropped += 1
+                        continue
+                    used += len(block) + 2
                 finding_blocks.append(block)
-                used += len(block) + 2
         for i, (url, v) in enumerate(sources, 1):
             content = v["content"] or v["snippet"]
             block = (
@@ -797,7 +804,7 @@ class Filter:
             )
         subagent_section = ""
         note = (subagent_note or "").strip()
-        summary = (summary or "").strip()
+        # (summary was already normalized above, before the budget ran)
         if summary:
             # One compact summary of all subagent findings replaces the raw
             # per-source blocks: the report writer reads less, and the summary
