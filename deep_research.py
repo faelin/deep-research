@@ -26,11 +26,15 @@ version: 3.17.0
 =======
 author: Faelin Landy
 <<<<<<< HEAD
+<<<<<<< HEAD
 version: 3.17.1
 >>>>>>> 69908e8 (v3.17.1: SSE stream timeout labeled correctly; drop dead code; document fail-open stop watch)
 =======
 version: 3.17.2
 >>>>>>> a3bb90c (v3.17.2: URL allow/deny lists gate collection and citations, not just fetching)
+=======
+version: 3.17.3
+>>>>>>> 0a51b8a (v3.17.3: surface skipped search-result URLs individually (first 5, then count))
 license: MIT
 description: >
     Deep-research TOGGLE for Open WebUI. Adds a "Deep Research" button to the
@@ -159,6 +163,10 @@ MAX_INJECTED_CHARS = 40000
 # response beats an abandoned one.
 _FETCH_TIMEOUT_SECONDS = 60.0
 _COMPLETE_TIMEOUT_SECONDS = 300.0
+# How many individually blocked search-result URLs get their own visible
+# status line; beyond this, only the aggregate count is reported so the
+# status stream stays readable when an allow list blocks most results.
+_MAX_BLOCKED_URL_SHOWN = 5
 
 
 def _err_brief(e: BaseException, limit: int = 200) -> str:
@@ -446,7 +454,8 @@ class Filter:
         collected: dict[str, dict] = {}
         past_queries: list[str] = []
         plan = ""
-        blocked_search_results = 0
+        # URLs dropped by the allow/deny gate, in order (deduplicated).
+        blocked_search_results: list[str] = []
 
         # ---- iterate: each round the model THINKS, then searches ------
         for round_idx in range(self.valves.MAX_ITERATIONS):
@@ -517,7 +526,15 @@ class Filter:
                         # from citations, subagent reviews and prompt
                         # injection. The _fetch_pages check stays as
                         # defense-in-depth.
-                        blocked_search_results += 1
+                        if url not in blocked_search_results:
+                            blocked_search_results.append(url)
+                            if len(blocked_search_results) <= _MAX_BLOCKED_URL_SHOWN:
+                                await self._status(
+                                    emit,
+                                    f"Skipped searching {url} because "
+                                    + self._url_block_reason(url),
+                                    done=False,
+                                )
                         continue
                     collected[url] = {
                         "title": r.get("title") or url,
@@ -541,11 +558,14 @@ class Filter:
                                 : self.valves.CONTENT_CHAR_LIMIT
                             ]
 
-            if blocked_search_results:
+            hidden = len(blocked_search_results) - min(
+                len(blocked_search_results), _MAX_BLOCKED_URL_SHOWN
+            )
+            if hidden > 0:
                 await self._status(
                     emit,
-                    f"Skipped {blocked_search_results} search result(s): "
-                    "internal or blocked by URL_ALLOW_LIST/URL_DENY_LIST",
+                    f"Skipped {hidden} more search result(s): internal or "
+                    "blocked by URL_ALLOW_LIST/URL_DENY_LIST",
                     done=False,
                 )
             await self._status(
@@ -1037,6 +1057,40 @@ class Filter:
         if allow:
             return any(h == a or h.endswith("." + a) for a in allow)
         return True
+
+    def _url_block_reason(self, url) -> str:
+        """Short, end-user-facing reason why the allow/deny gate rejected a
+        URL (mirrors the checks in _url_allowed/_host_allowed). Never raises:
+        any unexpected failure falls back to a generic reason."""
+        try:
+            from urllib.parse import urlparse
+
+            p = urlparse(str(url))
+            if p.scheme not in ("http", "https"):
+                return "it is not an http(s) URL"
+            h = (p.hostname or "").strip().lower().strip("[]")
+            if not h or h == "localhost" or h.endswith(".localhost"):
+                return "it is an internal host"
+            try:
+                ip = ipaddress.ip_address(h)
+                if (
+                    ip.is_private
+                    or ip.is_loopback
+                    or ip.is_link_local
+                    or ip.is_reserved
+                ):
+                    return "it is a private/internal address"
+            except ValueError:
+                pass
+            deny = self._csv_hosts(self.valves.URL_DENY_LIST)
+            if any(h == d or h.endswith("." + d) for d in deny):
+                return "it is in URL_DENY_LIST"
+            allow = self._csv_hosts(self.valves.URL_ALLOW_LIST)
+            if allow and not any(h == a or h.endswith("." + a) for a in allow):
+                return "it is not in URL_ALLOW_LIST"
+            return "it was blocked by the URL policy"
+        except Exception:
+            return "it was blocked by URL_ALLOW_LIST/URL_DENY_LIST"
 
     def _url_allowed(self, url) -> bool:
         # Instance method on purpose: it reads the operator's deny/allow
