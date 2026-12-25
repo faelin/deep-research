@@ -1002,11 +1002,15 @@ class Filter:
         return thinking, queries, enough
 
     def _clean_queries(self, queries):
-        out = []
+        # Dedup case-insensitively (matching the seen-set check in _think),
+        # while keeping the first occurrence's casing.
+        out: list[str] = []
+        seen: set[str] = set()
         for q in queries or []:
             if isinstance(q, str):
                 q = q.strip()
-                if q and q not in out:
+                if q and q.lower() not in seen:
+                    seen.add(q.lower())
                     out.append(q)
         return out
 
