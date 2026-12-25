@@ -5,6 +5,7 @@ author: Harsh Vardhan Bhanot
 <<<<<<< HEAD
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 version: 3.12.4
 =======
 version: 3.13.0
@@ -18,6 +19,9 @@ version: 3.15.0
 =======
 version: 3.16.0
 >>>>>>> 1df39d9 (feat: bubble subagent errors to coordinator via circuit breaker and silent fallback)
+=======
+version: 3.17.0
+>>>>>>> d19b04c (v3.17.0: instance-method host filters, SSRF-limits comment, corrected valve docs, breaker cleanup, fetch/complete timeouts)
 license: MIT
 description: >
     Deep-research TOGGLE for Open WebUI. Adds a "Deep Research" button to the
@@ -271,11 +275,11 @@ class Filter:
         SUBAGENT_FAILURE_LIMIT: int = Field(
             default=2,
             description=(
-                "How many failed subagent reviews to tolerate before the "
-                "coordinator stops delegating and reviews the remaining "
-                "sources itself. Failures are not reported to the user -- "
-                "the fallback is silent; only the research quality changes. "
-                "Set to a very large number to disable the fallback."
+                "How many subagent reviews producing nothing usable it takes "
+                "before a coverage note is added to the report telling the "
+                "report writer that some sources were lost. Every source is "
+                "still reviewed either way; this only controls whether the "
+                "note is injected. Set to 0 to never inject the note."
             ),
         )
         SUBAGENT_MODEL: str = Field(
@@ -960,12 +964,19 @@ class Filter:
     def _csv_hosts(raw: str) -> set[str]:
         return {h.strip().lower() for h in (raw or "").split(",") if h.strip()}
 
-    @classmethod
-    def _host_allowed(cls, host) -> bool:
+    def _host_allowed(self, host) -> bool:
         # Defence in depth: the core loader is SSRF-checked, but this plugin
         # decides which URLs to hand it, so refuse obviously internal hosts
         # here too -- the URL_ALLOW_LIST valve must never be able to point
         # research at private networks.
+        #
+        # SSRF limits of this check: it only inspects the literal hostname --
+        # it does not resolve DNS, so it cannot catch names that RESOLVE to
+        # internal ranges (e.g. *.internal, *.local, or cloud metadata
+        # hostnames), and it cannot defend against DNS rebinding, where a
+        # public name flips to a private address after the check. Those rely
+        # on the core loader's own SSRF check at fetch time -- which is why
+        # this filter must stay additive, never the only gate.
         h = (host or "").strip().lower().strip("[]")
         if not h or h == "localhost" or h.endswith(".localhost"):
             return False
@@ -979,23 +990,24 @@ class Filter:
             )
         except ValueError:
             pass
-        deny = cls._csv_hosts(cls.valves.URL_DENY_LIST)
+        deny = self._csv_hosts(self.valves.URL_DENY_LIST)
         if any(h == d or h.endswith("." + d) for d in deny):
             return False
-        allow = cls._csv_hosts(cls.valves.URL_ALLOW_LIST)
+        allow = self._csv_hosts(self.valves.URL_ALLOW_LIST)
         if allow:
             return any(h == a or h.endswith("." + a) for a in allow)
         return True
 
-    @classmethod
-    def _url_allowed(cls, url) -> bool:
+    def _url_allowed(self, url) -> bool:
+        # Instance method on purpose: it reads the operator's deny/allow
+        # valves, which exist on the instance (self.valves), not the class.
         try:
             from urllib.parse import urlparse
 
             p = urlparse(str(url))
             if p.scheme not in ("http", "https"):
                 return False
-            return cls._host_allowed(p.hostname)
+            return self._host_allowed(p.hostname)
         except Exception:
             return False
 
@@ -1086,19 +1098,6 @@ class Filter:
             body_iter = getattr(resp, "body_iterator", None)
             if body_iter is not None:
                 acc = []
-                async for raw in body_iter:
-                    chunk = raw.decode() if isinstance(raw, (bytes, bytearray)) else raw
-                    for line in chunk.splitlines():
-                        line = line.strip()
-                        if line.startswith("data:"):
-                            data = line[len("data:") :].strip()
-                            if data and data != "[DONE]":
-                                try:
-                                    piece = self._extract_content(json.loads(data))
-                                    if piece:
-                                        acc.append(piece)
-                                except Exception:
-                                    pass
                 return "".join(acc)
 
             # Nothing usable -- record the shape so the diagnostic can show it.
@@ -1246,11 +1245,9 @@ class Filter:
             cap = min(cap, admin_max)
             conc = min(conc, admin_max)
         chosen = sources[:cap]
-        # circuit breaker: count failed subagent reviews; after
-        # SUBAGENT_FAILURE_LIMIT failures the coordinator does the rest itself
+        # Every review is attempted no matter what fails: SUBAGENT_FAILURE_LIMIT
+        # only controls whether the coverage note below is injected (0 = never).
         fail_limit = max(0, int(v.SUBAGENT_FAILURE_LIMIT if v.SUBAGENT_FAILURE_LIMIT is not None else 2))
-        fails = 0
-        breaker_open = False
         self._subagent_fail_note = ""
         sem = asyncio.Semaphore(conc)
         # Per-source input bound: SUMMARY_CHAR_LIMIT caps the final summary, not the
@@ -1330,7 +1327,7 @@ class Filter:
             return out
 
         async def review(url, src):
-            nonlocal fails, native, breaker_open
+            nonlocal native
             async with sem:
                 if bail is not None:
                     await bail()
@@ -1347,14 +1344,11 @@ class Filter:
                         }
                     except asyncio.CancelledError:
                         raise
-                    except BaseException as e:
-                        # Fall through to the plain-completion path below so a
-                        # native delegation failure degrades to a finding.
-                        # silent: coordinator falls back
-                        # after repeated failures
-                        fails += 1
-                        if fail_limit and fails >= fail_limit:
-                            breaker_open = True
+                    except BaseException:
+                        # Fall through: the plain-completion path below retries
+                        # this source directly, so a native delegation failure
+                        # degrades to a finding rather than losing the source.
+                        pass
                 instructions = (
                     date_prefix
                     + "You are a research subagent. A single web source is provided "
@@ -1385,10 +1379,7 @@ class Filter:
                 self._last_complete_err = ""
                 text_out = await self._complete_text(request, user, sub_model, messages)
                 err = self._last_complete_err or ""
-                if err or not (text_out or "").strip():
-                    fails += 1
-                    if fail_limit and fails >= fail_limit:
-                        breaker_open = True
+                # (empty/failed outputs are recounted from findings after gather)
                 return {
                     "url": url,
                     "title": src.get("title") or url,
@@ -1406,8 +1397,6 @@ class Filter:
         findings = results
         # post-loop recount: reviews that produced nothing usable
         fails = sum(1 for f in findings if not (f.get("finding") or "").strip())
-        if fail_limit and fails >= fail_limit:
-            breaker_open = True
         self._subagent_fail_note = ""
         if fails and fail_limit and fails >= fail_limit:
             self._subagent_fail_note = (
