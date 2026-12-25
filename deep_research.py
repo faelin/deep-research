@@ -1,5 +1,6 @@
 """
 title: Deep Research
+<<<<<<< HEAD
 author: Harsh Vardhan Bhanot
 <<<<<<< HEAD
 <<<<<<< HEAD
@@ -22,6 +23,10 @@ version: 3.16.0
 =======
 version: 3.17.0
 >>>>>>> d19b04c (v3.17.0: instance-method host filters, SSRF-limits comment, corrected valve docs, breaker cleanup, fetch/complete timeouts)
+=======
+author: Faelin Landy
+version: 3.17.1
+>>>>>>> 69908e8 (v3.17.1: SSE stream timeout labeled correctly; drop dead code; document fail-open stop watch)
 license: MIT
 description: >
     Deep-research TOGGLE for Open WebUI. Adds a "Deep Research" button to the
@@ -419,6 +424,9 @@ class Filter:
         # without Redis). Only watch a reply that is live right now: temporary
         # and API chats aren't in the DB, and a Continue may carry a stale
         # done flag -- either would otherwise look "stopped" from the start.
+        # Consequence for temp/API chats: watch is on, but no reply row is
+        # ever stored, so _stopped always returns False and the DB polling
+        # does nothing -- Stop is still honoured via the task cancel above.
         meta = __metadata__ or {}
         chat_id, message_id = meta.get("chat_id"), meta.get("message_id")
         watch = not await self._stopped(chat_id, message_id)
@@ -539,7 +547,6 @@ class Filter:
         subagents_on = self.valves.SUBAGENT_ENABLED
         if subagents_on and not await _owui_subagents_server_enabled():
             subagents_on = False
-        findings = []
         try:
             if subagents_on and sources:
                 cap = max(1, int(self.valves.SUBAGENT_MAX or 1))
@@ -956,7 +963,13 @@ class Filter:
                     return await fn(*args)
                 return await asyncio.to_thread(fn, *args)
             except TypeError:
-                # likely the wrong signature -> try the next arg pattern
+                # Likely the wrong signature -> try the next arg pattern.
+                # Caveat: a TypeError raised INSIDE the engine call itself
+                # also lands here, and the retry then runs with the other
+                # signature before surfacing as "no results". Accepted:
+                # engines returning [] / raising proper exceptions are the
+                # normal path; the mislabel only shows up for engines that
+                # raise TypeError internally.
                 continue
             except Exception as e:
                 await self._status(
@@ -1140,6 +1153,11 @@ class Filter:
                 self._last_complete_err = (
                     f"unrecognized response type {type(resp).__name__}"
                 )
+        except asyncio.TimeoutError:
+            # The stream deadline above expired mid-accumulation: report it
+            # as a timeout, not as a parse error.
+            self._last_complete_err = f"call timed out after {_COMPLETE_TIMEOUT_SECONDS:.0f}s"
+            return ""
         except Exception as e:
             self._last_complete_err = f"parse raised {_err_brief(e)}"
             return ""
@@ -1209,7 +1227,6 @@ class Filter:
         ]
         self._last_complete_err = ""
         out = await self._complete_text(request, user, summary_model, messages)
-        err = self._last_complete_err or ""
         out = (out or "").strip()[:char_limit]
         if out:
             if emit:
@@ -1218,8 +1235,8 @@ class Filter:
                 )
         elif emit:
             await self._status(
-                    emit, "Summary skipped - using raw findings", done=False
-                )
+                emit, "Summary skipped - using raw findings", done=False
+            )
         return out
 
     async def _run_subagents(
@@ -1692,11 +1709,12 @@ class Filter:
                 msg = await msg
             if msg is not None:
                 return msg.get("done") is True
-            chat = _OWUIChats.get_chat_by_id(chat_id)
-            if inspect.isawaitable(chat):
-                chat = await chat
-            # Fail open: a missing chat row (temp/API chats never stored, or a
-            # race with delete) must NOT stop the research -- keep going.
+            # Fail open: a missing reply row means "keep going". This also
+            # covers the case where the reply row is never stored at all
+            # (temp/API chats): watch stays on but every poll returns False,
+            # so Stop is then caught only by Open WebUI cancelling this task.
+            # A chat-existence check was tried here and dropped: it did not
+            # change the outcome and cost a DB lookup per poll.
             return False
         except Exception:
             return False
