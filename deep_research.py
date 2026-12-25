@@ -369,6 +369,11 @@ class Filter:
         self.icon = ICON
         # Populated by _search_engine so a "no engine" failure can explain itself.
         self._last_engine_diag = ""
+        # The three diagnostic slots below are shared mutable state on the filter
+        # instance: each inlet pass overwrites them as it runs. This assumes one
+        # research pass per instance at a time; concurrent passes would race and
+        # misattribute diagnostics. Harmless under Open WebUI's per-request
+        # filter instantiation -- kept only as documentation of that assumption.
         # Raw text of the last internal reasoning call (for diagnostics).
         self._last_think_raw = ""
         # Why the last internal completion produced no text, if it failed.
@@ -453,7 +458,6 @@ class Filter:
         # Consequence for temp/API chats: watch is on, but no reply row is
         # ever stored, so _stopped always returns False and the DB polling
         # does nothing -- Stop is still honoured via the task cancel above.
-        meta = __metadata__ or {}
         chat_id, message_id = meta.get("chat_id"), meta.get("message_id")
         watch = not await self._stopped(chat_id, message_id)
 
@@ -471,122 +475,134 @@ class Filter:
 
         # ---- iterate: each round the model THINKS, then searches ------
         for round_idx in range(self.valves.MAX_ITERATIONS):
-            await bail_if_stopped()
-            # 1) reason about what's known / still missing, then pick queries.
-            #    Feeds forward the searches already run + evidence found so the
-            #    prompt adapts each round toward what's NOT yet covered.
-            thinking, queries, enough = await self._think(
-                request, user_obj, model, query, collected, round_idx, past_queries
-            )
-            if round_idx == 0:
-                await self._status(emit, f"Reasoning with model: {model}", done=False)
-            if round_idx == 0 and thinking:
-                # first round's reasoning doubles as the report's "planned approach"
-                plan = thinking
-            if thinking:
-                await self._status(
-                    emit, f"Round {round_idx + 1} thinking: {thinking}", done=False
-                )
-            else:
-                # No reasoning came back -> the internal model call failed or its
-                # output didn't parse. Surface why instead of silently repeating
-                # the same fallback queries every round.
-                raw = (self._last_think_raw or "").strip().replace("\n", " ")
-                err = (self._last_complete_err or "").strip()
-                await self._status(
-                    emit,
-                    f"Round {round_idx + 1}: reasoning step returned nothing from "
-                    f"model '{model}' — "
-                    + (
-                        f"raw output: {raw[:200]}"
-                        if raw
-                        else f"model call produced no text ({err or 'no detail'})"
-                    )
-                    + ". Falling back to template queries.",
-                    done=False,
-                )
-
-            # 2) stop early only once the model is satisfied AND the floor is met
-            if (
-                enough
-                and collected
-                and round_idx >= self.valves.MIN_ITERATIONS - 1
-            ):
-                await self._status(
-                    emit, "Enough evidence gathered - writing report", done=False
-                )
-                break
-
-            if not queries:
-                # no queries but not done yet: broaden so research keeps moving
-                queries = self._fallback_queries(
-                    query, self.valves.QUERIES_PER_ITERATION
-                )
-            queries = queries[: self.valves.QUERIES_PER_ITERATION]
-            past_queries.extend(queries)
-
-            # 3) search this round's queries
-            for q in queries:
+            try:
                 await bail_if_stopped()
-                await self._status(
-                    emit, f'Round {round_idx + 1}: searching "{q}"', done=False
+                # 1) reason about what's known / still missing, then pick queries.
+                #    Feeds forward the searches already run + evidence found so the
+                #    prompt adapts each round toward what's NOT yet covered.
+                thinking, queries, enough = await self._think(
+                    request, user_obj, model, query, collected, round_idx, past_queries
                 )
-                results = await self._search(request, engine, q, emit=emit)
-                for r in results[: self.valves.RESULTS_PER_QUERY]:
-                    url = r.get("link")
-                    if not url or url in collected:
-                        continue
-                    if not self._url_allowed(url):
-                        # Gate at collection time, not just at fetch time, so
-                        # URL_ALLOW_LIST/URL_DENY_LIST also exclude sources
-                        # from citations, subagent reviews and prompt
-                        # injection. The _fetch_pages check stays as
-                        # defense-in-depth.
-                        if url not in blocked_search_results:
-                            blocked_search_results.append(url)
-                            if len(blocked_search_results) <= _MAX_BLOCKED_URL_SHOWN:
-                                await self._status(
-                                    emit,
-                                    f"Skipped searching {url} because "
-                                    + self._url_block_reason(url),
-                                    done=False,
-                                )
-                        continue
-                    collected[url] = {
-                        "title": r.get("title") or url,
-                        "snippet": r.get("snippet") or "",
-                        "content": "",
-                    }
-
-            # 4) optionally read full pages
-            if self.valves.FETCH_FULL_CONTENT:
-                to_fetch = [u for u, v in collected.items() if not v["content"]][
-                    : self.valves.MAX_PAGES_TO_FETCH
-                ]
-                if to_fetch:
+                if round_idx == 0:
+                    await self._status(emit, f"Reasoning with model: {model}", done=False)
+                if round_idx == 0 and thinking:
+                    # first round's reasoning doubles as the report's "planned approach"
+                    plan = thinking
+                if thinking:
                     await self._status(
-                        emit, f"Reading {len(to_fetch)} page(s)…", done=False
+                        emit, f"Round {round_idx + 1} thinking: {thinking}", done=False
                     )
-                    texts = await self._fetch_pages(to_fetch, emit=emit)
-                    for u, txt in texts.items():
-                        if txt:
-                            collected[u]["content"] = txt[
-                                : self.valves.CONTENT_CHAR_LIMIT
-                            ]
+                else:
+                    # No reasoning came back -> the internal model call failed or its
+                    # output didn't parse. Surface why instead of silently repeating
+                    # the same fallback queries every round.
+                    raw = (self._last_think_raw or "").strip().replace("\n", " ")
+                    err = (self._last_complete_err or "").strip()
+                    await self._status(
+                        emit,
+                        f"Round {round_idx + 1}: reasoning step returned nothing from "
+                        f"model '{model}' — "
+                        + (
+                            f"raw output: {raw[:200]}"
+                            if raw
+                            else f"model call produced no text ({err or 'no detail'})"
+                        )
+                        + ". Falling back to template queries.",
+                        done=False,
+                    )
 
-            hidden = len(blocked_search_results) - min(
-                len(blocked_search_results), _MAX_BLOCKED_URL_SHOWN
-            )
-            if hidden > 0:
+                # 2) stop early only once the model is satisfied AND the floor is met
+                if (
+                    enough
+                    and collected
+                    and round_idx >= self.valves.MIN_ITERATIONS - 1
+                ):
+                    await self._status(
+                        emit, "Enough evidence gathered - writing report", done=False
+                    )
+                    break
+
+                if not queries:
+                    # no queries but not done yet: broaden so research keeps moving
+                    queries = self._fallback_queries(
+                        query, self.valves.QUERIES_PER_ITERATION
+                    )
+                queries = queries[: self.valves.QUERIES_PER_ITERATION]
+                past_queries.extend(queries)
+
+                # 3) search this round's queries
+                for q in queries:
+                    await bail_if_stopped()
+                    await self._status(
+                        emit, f'Round {round_idx + 1}: searching "{q}"', done=False
+                    )
+                    results = await self._search(request, engine, q, emit=emit)
+                    for r in results[: self.valves.RESULTS_PER_QUERY]:
+                        url = r.get("link")
+                        if not url or url in collected:
+                            continue
+                        if not self._url_allowed(url):
+                            # Gate at collection time, not just at fetch time, so
+                            # URL_ALLOW_LIST/URL_DENY_LIST also exclude sources
+                            # from citations, subagent reviews and prompt
+                            # injection. _fetch_pages re-checks the policy too,
+                            # but only as a safety net for direct callers.
+                            if url not in blocked_search_results:
+                                blocked_search_results.append(url)
+                                if len(blocked_search_results) <= _MAX_BLOCKED_URL_SHOWN:
+                                    await self._status(
+                                        emit,
+                                        f"Skipped searching {url} because "
+                                        + self._url_block_reason(url),
+                                        done=False,
+                                    )
+                            continue
+                        collected[url] = {
+                            "title": r.get("title") or url,
+                            "snippet": r.get("snippet") or "",
+                            "content": "",
+                        }
+
+                # 4) optionally read full pages
+                if self.valves.FETCH_FULL_CONTENT:
+                    to_fetch = [u for u, v in collected.items() if not v["content"]][
+                        : self.valves.MAX_PAGES_TO_FETCH
+                    ]
+                    if to_fetch:
+                        await self._status(
+                            emit, f"Reading {len(to_fetch)} page(s)…", done=False
+                        )
+                        texts = await self._fetch_pages(to_fetch, emit=emit)
+                        for u, txt in texts.items():
+                            if txt:
+                                collected[u]["content"] = txt[
+                                    : self.valves.CONTENT_CHAR_LIMIT
+                                ]
+
+                hidden = len(blocked_search_results) - min(
+                    len(blocked_search_results), _MAX_BLOCKED_URL_SHOWN
+                )
+                if hidden > 0:
+                    await self._status(
+                        emit,
+                        f"Skipped {hidden} more search result(s): internal or "
+                        "blocked by URL_ALLOW_LIST/URL_DENY_LIST",
+                        done=False,
+                    )
+                await self._status(
+                    emit, f"Collected {len(collected)} source(s) so far", done=False
+                )
+
+            except Exception as e:
+                # Last line of defence: never leave the spinner on the screen
+                # without a terminal status. asyncio.CancelledError is a
+                # BaseException in 3.8+, so a user Stop propagates untouched.
                 await self._status(
                     emit,
-                    f"Skipped {hidden} more search result(s): internal or "
-                    "blocked by URL_ALLOW_LIST/URL_DENY_LIST",
-                    done=False,
+                    f"Deep Research stopped unexpectedly: {_err_brief(e)}",
+                    done=True,
                 )
-            await self._status(
-                emit, f"Collected {len(collected)} source(s) so far", done=False
-            )
+                return body
 
         await bail_if_stopped()
         if not collected:
@@ -608,16 +624,9 @@ class Filter:
         try:
             if subagents_on and sources:
                 cap = max(1, int(self.valves.SUBAGENT_MAX or 1))
-                if _OWUIConfig is not None:
-                    try:
-                        got = _OWUIConfig.get("subagents.max_concurrent")
-                        if inspect.isawaitable(got):
-                            got = await got
-                        got = int(got) if got else None
-                        if got is not None and got > 0:
-                            cap = min(cap, got)
-                    except Exception:
-                        pass
+                admin_max = await self._admin_max_concurrent()
+                if admin_max is not None:
+                    cap = min(cap, admin_max)
                 await self._status(
                     emit, f"Subagents reviewing {min(len(sources), cap)} source(s)…", done=False
                 )
@@ -870,7 +879,11 @@ class Filter:
         """
         n = self.valves.QUERIES_PER_ITERATION
         past_queries = past_queries or []
-        first = not collected
+        # Round identity comes from round_idx, not from whether anything was
+        # collected yet: after empty early rounds, collected is still empty and
+        # a `not collected` test would re-issue the Round-1 prompt, ignoring
+        # past_queries and making the model repeat the same searches.
+        first = round_idx == 0
 
         # A date header alone doesn't survive into the queries — it's passive
         # context competing with the JSON-format instructions below it. Restate
@@ -1127,22 +1140,38 @@ class Filter:
         # policy reads the operator's deny/allow valves from self.valves.
         return self._url_block_reason(url) == ""
 
+    async def _admin_max_concurrent(self):
+        """Read the admin-configured subagents.max_concurrent limit (Admin Panel >
+        Settings > Subagents). Open WebUI's subagents.max_concurrent gates
+        foreground delegation (the only mode the plugin uses; max_async only gates
+        background delegation), so it is the operative limit for both the plugin's
+        SUBAGENT_MAX and SUBAGENT_CONCURRENCY valves: a research pass cannot
+        productively run more parallel reviews than the admin allows, and a total
+        cap above it would just serialize anyway. Returns a positive int, or None
+        when unset / -1 / unreadable (treated as unlimited, valves untouched)."""
+        if _OWUIConfig is None:
+            return None
+        try:
+            got = _OWUIConfig.get("subagents.max_concurrent")
+            if inspect.isawaitable(got):
+                got = await got
+            got = int(got) if got else None
+            if got is not None and got > 0:
+                return got
+        except Exception:
+            pass
+        return None
+
     async def _fetch_pages(self, urls: list[str], emit=None) -> dict[str, str]:
         # Drop internal/loopback/private hosts before anything is loaded, and
         # honour the operator's allow/deny lists (which can only narrow, never
         # re-open private ranges).
-        allowed = [u for u in urls if self._url_allowed(u)]
-        blocked = len(urls) - len(allowed)
-        if blocked:
-            await self._status(
-                emit,
-                f"Skipped {blocked} URL(s): internal or blocked by "
-                "URL_ALLOW_LIST/URL_DENY_LIST",
-                done=False,
-            )
-            if not allowed:
-                return {}
-            urls = allowed
+        # Re-check the policy here so this method is safe for any future
+        # caller, not just inlet (which already gated every URL and reports
+        # the reasons itself -- so no status line here, it would double-count).
+        urls = [u for u in urls if self._url_allowed(u)]
+        if not urls:
+            return {}
         # Only Open WebUI's own loader: SSRF-checked, bounded concurrency, and
         # it parses pages off the event loop. If it fails we keep the search
         # snippets. The old raw-aiohttp fallback read whole files into memory
@@ -1367,24 +1396,9 @@ class Filter:
         if not v.SUBAGENT_ENABLED or not sources:
             return []
         sub_model = (v.SUBAGENT_MODEL or "").strip() or model
-        # Guard the plugin's own caps by the admin-configured subagent limits
-        # (Admin Panel > Settings > Subagents). Open WebUI's subagents.max_concurrent
-        # gates foreground delegation (the only mode the plugin uses; max_async only
-        # gates background delegation), so it is the operative limit for both valves:
-        # a research pass cannot productively run more parallel reviews than the
-        # admin allows, and a total cap above it would just serialize anyway. -1 or
-        # unset means unlimited and leaves the valve untouched.
-        admin_max = None
-        if _OWUIConfig is not None:
-            try:
-                got = _OWUIConfig.get("subagents.max_concurrent")
-                if inspect.isawaitable(got):
-                    got = await got
-                got = int(got) if got else None
-                if got is not None and got > 0:
-                    admin_max = got
-            except Exception:
-                admin_max = None
+        # Guard the plugin's own caps by the admin-configured subagent limit
+        # (see _admin_max_concurrent).
+        admin_max = await self._admin_max_concurrent()
         cap = max(1, int(v.SUBAGENT_MAX or 1))
         conc = max(1, int(v.SUBAGENT_CONCURRENCY or 1))
         if admin_max is not None:
