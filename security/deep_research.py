@@ -1,7 +1,7 @@
 """
 title: Deep Research
 author: Harsh Vardhan Bhanot
-version: 3.13.0
+version: 3.14.0
 license: MIT
 description: >
     Deep-research TOGGLE for Open WebUI. Adds a "Deep Research" button to the
@@ -299,7 +299,7 @@ class Filter:
         if not engine:
             await self._status(
                 emit,
-                "Deep Research v3.13.0: no web search engine configured "
+                "Deep Research v3.14.0: no web search engine configured "
                 "(Admin → Web Search) — diag: " + (self._last_engine_diag or "(none)"),
                 done=True,
             )
