@@ -27,6 +27,7 @@ version: 3.17.0
 author: Faelin Landy
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 version: 3.17.1
 >>>>>>> 69908e8 (v3.17.1: SSE stream timeout labeled correctly; drop dead code; document fail-open stop watch)
 =======
@@ -35,6 +36,9 @@ version: 3.17.2
 =======
 version: 3.17.3
 >>>>>>> 0a51b8a (v3.17.3: surface skipped search-result URLs individually (first 5, then count))
+=======
+version: 3.17.4
+>>>>>>> bbb4ed2 (feat: EVIDENCE_CHAR_BUDGET valve caps the digest; cap shown past-queries (v3.17.4))
 license: MIT
 description: >
     Deep-research TOGGLE for Open WebUI. Adds a "Deep Research" button to the
@@ -359,6 +363,16 @@ class Filter:
                 "Character cap for the final compact summary produced by the "
                 "summary model. The summary is asked to fit within this many "
                 "characters and is hard-truncated to it."
+            ),
+        )
+        EVIDENCE_CHAR_BUDGET: int = Field(
+            default=20000,
+            description=(
+                "Total character budget for the evidence digest shown to the "
+                "planning model in later research rounds. Sources are included "
+                "(first-come) until the budget fills; the rest is replaced by "
+                "an omitted-sources marker. Bounds prompt growth when many "
+                "pages are collected. 0 or negative means no cap."
             ),
         )
 
@@ -927,7 +941,11 @@ class Filter:
             # push toward the gaps — uncovered subtopics, counter-evidence,
             # specifics, recent data, comparisons, authoritative sources.
             digest = self._evidence_digest(collected)
-            searched = "\n".join(f"- {q}" for q in past_queries) or "(none)"
+            # Show only the most recent searches: repeats are already filtered
+            # out downstream anyway, so old entries cost prompt space without
+            # adding signal once MAX_ITERATIONS is raised.
+            shown_queries = past_queries[-20:]
+            searched = "\n".join(f"- {q}" for q in shown_queries) or "(none)"
             sys = (
                 self._current_date_prefix()
                 + "You are a research agent continuing an investigation, working in "
@@ -1781,15 +1799,28 @@ class Filter:
         planning prompt in later rounds. Fenced with <<<SOURCE ...>>> markers
         and framed inline as untrusted data by the caller, so a page that
         echoes the fence cannot pose as a system instruction. Titles are
-        marker-sanitized because they are search-engine-controlled text."""
+        marker-sanitized because they are search-engine-controlled text.
+        The whole digest is capped by EVIDENCE_CHAR_BUDGET (first-come
+        sources win; the remainder collapses into one marker line) so a
+        long run with many pages cannot inflate the prompt without bound."""
+        budget = int(self.valves.EVIDENCE_CHAR_BUDGET or 0)
         lines = []
+        used = 0
+        omitted = 0
         for i, (url, v) in enumerate(collected.items(), 1):
             body = (v["content"] or v["snippet"])[:600]
             title = _safe_marker_text(v["title"])
-            lines.append(
+            chunk = (
                 f"<<<SOURCE {i} | {title} | {_safe_marker_text(url)}>>>\n"
                 f"{body}\n<<<END SOURCE {i}>>>"
             )
+            if budget > 0 and used + len(chunk) > budget:
+                omitted += 1
+                continue
+            used += len(chunk)
+            lines.append(chunk)
+        if omitted:
+            lines.append(f"({omitted} further source(s) omitted: EVIDENCE_CHAR_BUDGET)")
         return "\n\n".join(lines)
 
     def _parse_json(self, text):
