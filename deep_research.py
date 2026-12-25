@@ -74,6 +74,7 @@ requirements:
 # and model connections you've already configured -- no extra keys.
 
 import asyncio
+import contextvars
 import inspect
 import ipaddress
 import json
@@ -172,6 +173,14 @@ MAX_INJECTED_CHARS = 40000
 # response beats an abandoned one.
 _FETCH_TIMEOUT_SECONDS = 60.0
 _COMPLETE_TIMEOUT_SECONDS = 300.0
+
+# Per-task failure reason for the most recent internal completion call.
+# asyncio tasks copy the context at creation, so concurrent reviews each
+# get their own value; the sequential inlet caller reads it via the token
+# reset around its call.
+_complete_error_ctx: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "deep_research_complete_error", default=""
+)
 # How many individually blocked search-result URLs get their own visible
 # status line; beyond this, only the aggregate count is reported so the
 # status stream stays readable when an allow list blocks most results.
@@ -396,6 +405,7 @@ class Filter:
         self._last_think_raw = ""
         # Why the last internal completion produced no text, if it failed.
         self._last_complete_err = ""
+        _complete_error_ctx.set("")
         # actionable, coordinator-internal note about subagent coverage; "" = fine
         self._subagent_fail_note = ""
 
@@ -1231,7 +1241,20 @@ class Filter:
             "stream": False,
             "temperature": self.valves.TEMPERATURE,
         }
-        self._last_complete_err = ""
+        # Failure reason travels in a context variable: each asyncio task
+        # copies the context at creation, so concurrent reviews can never
+        # overwrite one another's error. The shared self._last_complete_err
+        # is still updated for the sequential inlet caller.
+        error = ""
+
+        def _record_error(msg: str) -> str:
+            """Record this call's failure reason in the caller's slot."""
+            nonlocal error
+            error = msg
+            _complete_error_ctx.set(msg)
+            self._last_complete_err = msg
+            return error
+
         try:
             if self.valves.BYPASS_INTERNAL_FILTERS:
                 # bypass_filter=True: this is an internal system call reusing
@@ -1248,10 +1271,10 @@ class Filter:
             if inspect.isawaitable(resp):
                 resp = await asyncio.wait_for(resp, timeout=_COMPLETE_TIMEOUT_SECONDS)
         except asyncio.TimeoutError:
-            self._last_complete_err = f"call timed out after {_COMPLETE_TIMEOUT_SECONDS:.0f}s"
+            _record_error(f"call timed out after {_COMPLETE_TIMEOUT_SECONDS:.0f}s")
             return ""
         except Exception as e:
-            self._last_complete_err = f"call raised {_err_brief(e)}"
+            _record_error(f"call raised {_err_brief(e)}")
             return ""
         try:
             # Non-streaming dict response (OpenAI-shape OR Ollama-shape).
@@ -1283,20 +1306,20 @@ class Filter:
 
             # Nothing usable -- record the shape so the diagnostic can show it.
             if isinstance(resp, dict):
-                self._last_complete_err = (
+                _record_error(
                     f"empty content; response keys={list(resp.keys())}"
                 )
             else:
-                self._last_complete_err = (
+                _record_error(
                     f"unrecognized response type {type(resp).__name__}"
                 )
         except asyncio.TimeoutError:
             # The stream deadline above expired mid-accumulation: report it
             # as a timeout, not as a parse error.
-            self._last_complete_err = f"call timed out after {_COMPLETE_TIMEOUT_SECONDS:.0f}s"
+            _record_error(f"call timed out after {_COMPLETE_TIMEOUT_SECONDS:.0f}s")
             return ""
         except Exception as e:
-            self._last_complete_err = f"parse raised {_err_brief(e)}"
+            _record_error(f"parse raised {_err_brief(e)}")
             return ""
         return ""
 
@@ -1369,7 +1392,6 @@ class Filter:
             {"role": "system", "content": prompt},
             {"role": "user", "content": f"Full report from the research subagents:\n\n{report}"},
         ]
-        self._last_complete_err = ""
         out = await self._complete_text(request, user, summary_model, messages)
         out = (out or "").strip()[:char_limit]
         if out:
@@ -1553,11 +1575,12 @@ class Filter:
                     {"role": "system", "content": preamble + instructions},
                     {"role": "user", "content": "Review the source above and write the finding."},
                 ]
-                # _complete_text records failures on one shared slot; read it
-                # immediately after the call so each subagent keeps its own error.
-                self._last_complete_err = ""
-                text_out = await self._complete_text(request, user, sub_model, messages)
-                err = self._last_complete_err or ""
+                # Each review runs in its own task, so the context-variable
+                # error channel is per-review and nothing gets overwritten.
+                text_out = await self._complete_text(
+                    request, user, sub_model, messages
+                )
+                err = _complete_error_ctx.get()
                 # (empty/failed outputs are recounted from findings after gather)
                 return {
                     "url": url,
