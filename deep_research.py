@@ -25,8 +25,12 @@ version: 3.17.0
 >>>>>>> d19b04c (v3.17.0: instance-method host filters, SSRF-limits comment, corrected valve docs, breaker cleanup, fetch/complete timeouts)
 =======
 author: Faelin Landy
+<<<<<<< HEAD
 version: 3.17.1
 >>>>>>> 69908e8 (v3.17.1: SSE stream timeout labeled correctly; drop dead code; document fail-open stop watch)
+=======
+version: 3.17.2
+>>>>>>> a3bb90c (v3.17.2: URL allow/deny lists gate collection and citations, not just fetching)
 license: MIT
 description: >
     Deep-research TOGGLE for Open WebUI. Adds a "Deep Research" button to the
@@ -243,16 +247,18 @@ class Filter:
         URL_ALLOW_LIST: str = Field(
             default="",
             description=(
-                "Comma-separated host suffixes. When non-empty, only matching hosts "
-                "(and subdomains) are fetched. Private/loopback/link-local/reserved "
-                "hosts are always blocked regardless of this list."
+                "Comma-separated host suffixes. When non-empty, only matching "
+                "hosts (and subdomains) are collected, cited and fetched. "
+                "Private/loopback/link-local/reserved hosts are always blocked "
+                "regardless of this list."
             ),
         )
         URL_DENY_LIST: str = Field(
             default="",
             description=(
-                "Comma-separated host suffixes. Matching hosts (and subdomains) are "
-                "dropped before loading, even when the allow list would pass them."
+                "Comma-separated host suffixes. Matching hosts (and subdomains) "
+                "are dropped before collection, citing and loading, even when the "
+                "allow list would pass them."
             ),
         )
         SUBAGENT_ENABLED: bool = Field(
@@ -440,6 +446,7 @@ class Filter:
         collected: dict[str, dict] = {}
         past_queries: list[str] = []
         plan = ""
+        blocked_search_results = 0
 
         # ---- iterate: each round the model THINKS, then searches ------
         for round_idx in range(self.valves.MAX_ITERATIONS):
@@ -504,6 +511,14 @@ class Filter:
                     url = r.get("link")
                     if not url or url in collected:
                         continue
+                    if not self._url_allowed(url):
+                        # Gate at collection time, not just at fetch time, so
+                        # URL_ALLOW_LIST/URL_DENY_LIST also exclude sources
+                        # from citations, subagent reviews and prompt
+                        # injection. The _fetch_pages check stays as
+                        # defense-in-depth.
+                        blocked_search_results += 1
+                        continue
                     collected[url] = {
                         "title": r.get("title") or url,
                         "snippet": r.get("snippet") or "",
@@ -526,6 +541,13 @@ class Filter:
                                 : self.valves.CONTENT_CHAR_LIMIT
                             ]
 
+            if blocked_search_results:
+                await self._status(
+                    emit,
+                    f"Skipped {blocked_search_results} search result(s): "
+                    "internal or blocked by URL_ALLOW_LIST/URL_DENY_LIST",
+                    done=False,
+                )
             await self._status(
                 emit, f"Collected {len(collected)} source(s) so far", done=False
             )
