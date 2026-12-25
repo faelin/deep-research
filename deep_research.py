@@ -3,6 +3,7 @@ title: Deep Research
 author: Harsh Vardhan Bhanot
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 version: 3.12.4
 =======
 version: 3.13.0
@@ -10,6 +11,9 @@ version: 3.13.0
 =======
 version: 3.14.0
 >>>>>>> 962e9a5 (deep_research: bump version to 3.14.0)
+=======
+version: 3.15.0
+>>>>>>> eaa2ae6 (Bump plugin version to 3.15.0 for the summary-valve and admin-limit feature set)
 license: MIT
 description: >
     Deep-research TOGGLE for Open WebUI. Adds a "Deep Research" button to the
