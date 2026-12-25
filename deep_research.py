@@ -495,7 +495,11 @@ class Filter:
                 )
 
             # 2) stop early only once the model is satisfied AND the floor is met
-            if enough and collected and round_idx >= self.valves.MIN_ITERATIONS:
+            if (
+                enough
+                and collected
+                and round_idx >= self.valves.MIN_ITERATIONS - 1
+            ):
                 await self._status(
                     emit, "Enough evidence gathered - writing report", done=False
                 )
@@ -1568,7 +1572,8 @@ class Filter:
         try:
             bm = (body or {}).get("model")
             if bm and not self._is_self(bm):
-                return await self._note_fallback(emit, bm, "current chat model")
+                # The normal path, not a fallback: no "fell back" warning here.
+                return bm
         except Exception:
             pass
 
@@ -1614,6 +1619,8 @@ class Filter:
 
     async def _note_fallback(self, emit, model, why: str):
         # Make silent model fallback visible instead of surprising the user.
+        # Only used for genuine fallbacks -- the chat's own selected model is
+        # the normal path and resolves without a warning.
         await self._status(
             emit,
             f"Deep Research fell back to model \"{model}\" ({why}); set the "
