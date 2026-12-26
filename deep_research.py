@@ -31,6 +31,7 @@ author: Faelin Landy
 <<<<<<< HEAD
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 version: 3.17.1
 >>>>>>> 69908e8 (v3.17.1: SSE stream timeout labeled correctly; drop dead code; document fail-open stop watch)
 =======
@@ -51,6 +52,9 @@ version: 3.17.6
 =======
 version: 3.17.7
 >>>>>>> abc32ae (chore: bump version to 3.17.7)
+=======
+version: 3.17.8
+>>>>>>> 9a3927f (fix: pre-check URL policy before any outbound redirect-probe request)
 license: MIT
 description: >
     Deep-research TOGGLE for Open WebUI. Adds a "Deep Research" button to the
@@ -1235,16 +1239,32 @@ class Filter:
         if not origin:
             return ""
         absolute = urljoin(origin + "/", url.lstrip("/"))
-        return await self._probe_redirect(absolute)
+        # Pre-check the destination against the URL policy BEFORE any
+        # outbound request: a denied or internal target is never probed,
+        # and the policy travels with the probe so every redirect hop is
+        # re-checked before the next request is made.
+        if self._url_block_reason(absolute) != "":
+            return ""
+        return await self._probe_redirect(absolute, self._url_block_reason)
 
-    async def _probe_redirect(self, absolute_url: str) -> str:
+    async def _probe_redirect(self, absolute_url: str, url_policy=None) -> str:
         # Follow redirects with a tiny GET and return the final URL, without
         # ever reading the response body. Returns "" on any failure. Only
         # ever called for links the caller has already identified as
         # citation redirects, and the result is re-gated by the caller.
+        #
+        # url_policy, when given, is the caller's policy callable (the
+        # single source of truth _url_block_reason). Every hop URL -- the
+        # initial one and each redirect target -- is checked against it
+        # BEFORE the request that would fetch it, so the probe can never
+        # touch a denied or internal host even if a redirect points there.
         try:
             import urllib.error
             import urllib.request
+
+            # Pre-check the destination before the first request is made.
+            if url_policy is not None and url_policy(absolute_url) != "":
+                return ""
 
             req = urllib.request.Request(
                 absolute_url, method="GET",
@@ -1261,6 +1281,12 @@ class Filter:
                     if self.hops > _GO_RESOLVE_MAX_REDIRECTS:
                         raise urllib.error.HTTPError(
                             newurl, code, "too many redirects", headers, fp
+                        )
+                    # Gate every hop BEFORE urllib follows it: a redirect
+                    # into a denied or internal host stops the probe here.
+                    if url_policy is not None and url_policy(newurl) != "":
+                        raise urllib.error.HTTPError(
+                            newurl, code, "blocked by URL policy", headers, fp
                         )
                     return super().redirect_request(req, fp, code, msg, headers, newurl)
 
@@ -1290,8 +1316,9 @@ class Filter:
         """Single source of truth for the URL policy. Returns a short,
         end-user-facing reason why the allow/deny gate rejected the URL, or
         "" when it is allowed. All admission checks (_url_allowed, and the
-        inlet collection gate that goes through it) route through here, so
-        the deny/allow logic lives in exactly one place and cannot drift.
+        inlet collection gate and the redirect-probe pre-check that go
+        through it) route through here, so the deny/allow logic lives in
+        exactly one place and cannot drift.
         Never raises: an unexpected parse failure fails closed with a generic
         reason.
 
