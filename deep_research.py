@@ -32,6 +32,7 @@ author: Faelin Landy
 <<<<<<< HEAD
 <<<<<<< HEAD
 <<<<<<< HEAD
+<<<<<<< HEAD
 version: 3.17.1
 >>>>>>> 69908e8 (v3.17.1: SSE stream timeout labeled correctly; drop dead code; document fail-open stop watch)
 =======
@@ -55,6 +56,9 @@ version: 3.17.7
 =======
 version: 3.17.8
 >>>>>>> 9a3927f (fix: pre-check URL policy before any outbound redirect-probe request)
+=======
+version: 3.18.0
+>>>>>>> a02bd54 (feat: close the report with a cited-only bibliography and a methods/limitations section)
 license: MIT
 description: >
     Deep-research TOGGLE for Open WebUI. Adds a "Deep Research" button to the
@@ -78,9 +82,13 @@ requirements:
 #   3. (Optionally) fetches the full text of the top pages.
 #   4. Repeats until the model judges the evidence sufficient (respecting
 #      MIN_ITERATIONS) or MAX_ITERATIONS is reached.
-#   5. Injects the numbered sources + "write a cited report" instructions into
-#      the conversation, and attaches the sources as clickable citations.
-# Your normally-selected model then generates the final answer.
+#   5. Injects the numbered sources + "write a cited report" instructions
+#      into the conversation, and attaches the sources as clickable citations.
+#      The instructions require a 'Sources' bibliography of ONLY the sources
+#      actually cited, plus a 'Research Methods & Limitations' section that
+#      reports problems found during research (paywalled, login-only, or
+#      otherwise inaccessible sources) -- the writer never invents them.
+#   6. Your normally-selected model then generates the final answer.
 #
 # It calls Open WebUI's *internal* helpers so it inherits whatever search engine
 # and model connections you've already configured -- no extra keys.
@@ -197,6 +205,18 @@ _complete_error_ctx: contextvars.ContextVar[str] = contextvars.ContextVar(
 # status line; beyond this, only the aggregate count is reported so the
 # status stream stays readable when an allow list blocks most results.
 _MAX_BLOCKED_URL_SHOWN = 5
+# Caps for the research-problems log that backs the report's "Research Methods
+# & Limitations" section. The log itself is capped at _MAX_PROBLEM_LOG entries;
+# these control how many of each kind get listed individually in that section.
+_MAX_PROBLEM_LOG = 100
+_MAX_BLOCKED_LISTED = 10
+_MAX_FETCH_LISTED = 10
+# A successfully fetched page shorter than this (in characters) is treated as
+# "no usable text" -- the usual fingerprint of a paywall wall, a login-only
+# page or a JS-rendered page the loader cannot read. Only pages that WERE
+# fetched count, so the heuristic can never fire on pages the policy gate
+# skipped (those are already reported with their policy reason).
+_PAYWALL_MIN_CHARS = 200
 # Fallback when Open WebUI's blob codec is not importable.
 _owui_blob_digest = None
 # Open WebUI can hand back citation-redirect links ("/go/v1/<token>")
@@ -523,6 +543,13 @@ class Filter:
         plan = ""
         # URLs dropped by the allow/deny gate, in order (deduplicated).
         blocked_search_results: list[str] = []
+        # Why each blocked URL was blocked (same key space as above), so the
+        # report's methods/limitations section can name the policy reason.
+        blocked_reasons: dict[str, str] = {}
+        # (url, brief reason) for pages whose full text could not be read --
+        # fetch failures, empty responses, or pages that came back nearly
+        # empty (the usual fingerprint of a paywall/login/JS-only page).
+        fetch_problems: list[tuple[str, str]] = []
         # Citation-redirect links (/go/v1/<token>) resolved to real URLs,
         # in order. These are admitted through the normal policy gate and
         # surface as citations, never as extra research links.
@@ -616,6 +643,7 @@ class Filter:
                             # but only as a safety net for direct callers.
                             if url not in blocked_search_results:
                                 blocked_search_results.append(url)
+                                blocked_reasons[url] = self._url_block_reason(url)
                                 if len(blocked_search_results) <= _MAX_BLOCKED_URL_SHOWN:
                                     await self._status(
                                         emit,
@@ -640,11 +668,33 @@ class Filter:
                             emit, f"Reading {len(to_fetch)} page(s)…", done=False
                         )
                         texts = await self._fetch_pages(to_fetch, emit=emit)
-                        for u, txt in texts.items():
-                            if txt:
-                                collected[u]["content"] = txt[
-                                    : self.valves.CONTENT_CHAR_LIMIT
-                                ]
+                        for u in to_fetch:
+                            txt = (texts.get(u) or "").strip()
+                            if not txt:
+                                # Nothing readable came back at all: fetch
+                                # failure, empty page, or a hard paywall/login
+                                # wall. Logged for the report's limitations
+                                # section; the search snippet still backs it.
+                                if len(fetch_problems) < _MAX_PROBLEM_LOG:
+                                    fetch_problems.append(
+                                        (u, "no usable text could be read")
+                                    )
+                                continue
+                            if (
+                                len(txt) < _PAYWALL_MIN_CHARS
+                                and len(fetch_problems) < _MAX_PROBLEM_LOG
+                            ):
+                                # Nearly-empty page: almost always a paywall,
+                                # a login-only page, or a JS-rendered page the
+                                # loader cannot execute. The little text it did
+                                # return is still kept -- it is flagged, not
+                                # dropped.
+                                fetch_problems.append(
+                                    (u, "page returned almost no readable text")
+                                )
+                            collected[u]["content"] = txt[
+                                : self.valves.CONTENT_CHAR_LIMIT
+                            ]
 
                 hidden = len(blocked_search_results) - min(
                     len(blocked_search_results), _MAX_BLOCKED_URL_SHOWN
@@ -743,7 +793,16 @@ class Filter:
 
         # ---- inject evidence so the selected model writes the report --
         body = self._inject_research(
-            body, query, plan, sources, findings=findings, summary=summary, subagent_note=(self._subagent_fail_note if findings else "")
+            body,
+            query,
+            plan,
+            sources,
+            findings=findings,
+            summary=summary,
+            subagent_note=(self._subagent_fail_note if findings else ""),
+            blocked=blocked_search_results,
+            blocked_reasons=blocked_reasons,
+            fetch_problems=fetch_problems,
         )
         await self._status(
             emit, f"Research done - {len(sources)} sources. Writing answer…", done=True
@@ -800,7 +859,19 @@ class Filter:
         body["messages"] = messages
         return body
 
-    def _inject_research(self, body, query, plan, sources, findings=None, summary="", subagent_note=""):
+    def _inject_research(
+        self,
+        body,
+        query,
+        plan,
+        sources,
+        findings=None,
+        summary="",
+        subagent_note="",
+        blocked=None,
+        blocked_reasons=None,
+        fetch_problems=None,
+    ):
         # Evidence blocks are fenced with explicit delimiters so the model can
         # tell untrusted web text apart from the instructions around it, and a
         # total character budget keeps a page full of hostile text (or one that
@@ -891,6 +962,43 @@ class Filter:
 
         if note:
             subagent_section = note + "\n\n" + subagent_section
+        # The research-problems block for the report's "Research Methods &
+        # Limitations" section: search results dropped by the access policy,
+        # and pages whose full text could not be read (fetch failures, empty
+        # pages, or pages that came back nearly empty -- the usual fingerprint
+        # of a paywall, a login-only page or a JS-rendered page the loader
+        # cannot execute). Both lists are capped so the prompt stays bounded;
+        # the writer is told to report them only when they actually affected
+        # the research, and never to invent more.
+        problems_block = ""
+        bl = blocked or []
+        fp = fetch_problems or []
+        if bl or fp:
+            plines: list[str] = []
+            if bl:
+                shown_bl = bl[:_MAX_BLOCKED_LISTED]
+                for u in shown_bl:
+                    reason = (
+                        (blocked_reasons or {}).get(u) or "blocked by access policy"
+                    )
+                    plines.append(f"- {u} -- not searched in full: {reason}.")
+                more_bl = len(bl) - len(shown_bl)
+                if more_bl > 0:
+                    plines.append(
+                        f"- (+{more_bl} more search results skipped by the same gate.)"
+                    )
+            if fp:
+                shown_fp = fp[:_MAX_FETCH_LISTED]
+                for u, why in shown_fp:
+                    plines.append(f"- {u} -- fetched, but {why}.")
+                more_fp = len(fp) - len(shown_fp)
+                if more_fp > 0:
+                    plines.append(f"- (+{more_fp} more pages with no usable full text.)")
+            problems_block = (
+                "\n\nKnown problems found during research (report them only if "
+                "they affected the research; do NOT invent more):\n"
+                + "\n".join(plines)
+            )
         now = datetime.now().astimezone()
         instructions = (
             self._current_date_prefix()
@@ -900,9 +1008,19 @@ class Filter:
             "question using ONLY these sources. Add inline citations like [1], [2] "
             "directly after the claims they support. Use markdown headings and "
             "bullet lists where helpful, and note any disagreement or uncertainty "
-            "between sources. Do not invent facts or citations. End with a "
-            "'Sources' section listing each numbered source as a markdown link.\n"
-            "Date the report so a reader knows how fresh it is:\n"
+            "between sources. Do not invent facts or citations. Close the report "
+            "with these two sections, in this order:\n"
+            "- 'Sources': a bibliography listing ONLY the sources you actually "
+            "cited in the report above, each as a numbered markdown link "
+            "([n] title - url). Do not list a source you did not cite.\n"
+            "- 'Research Methods & Limitations': one or two sentences describing "
+            "how the research was done (the searches run and the pages read), "
+            "then -- only if relevant -- a short bullet list of the problems "
+            "that affected the research (e.g. paywalled, login-only or "
+            "otherwise inaccessible sources). If there were none, say so in one "
+            "sentence; do not pad this section.\n"
+            + problems_block
+            + "Date the report so a reader knows how fresh it is:\n"
             f"- Open with this exact line, then a blank line, then the report: "
             f"*As of {now:%B %d, %Y}*\n"
             "- Anything time-sensitive (a price, a version number, a ranking, a "

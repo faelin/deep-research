@@ -103,6 +103,17 @@ sysc_raw = p._inject_research({"messages": [{"role": "user", "content": "q"}]}, 
 assert "<<<SUBAGENT FINDING 1 | A | https://a.example>>>" in raw_markers, "raw finding 1 marker"
 assert "<<<SUBAGENT FINDING 2 | B | https://b.example>>>" in raw_markers, "raw finding 2 marker"
 assert not any(l.startswith("<<<SUBAGENT SUMMARY>>>") for l in sysc_raw.split("\n")), "no summary frame when summary empty"
+
+# --- v3.18.0: report-closing sections -- cited-only bibliography and a
+# methods/limitations section fed by the actual research problems. ---
+sysc_clean = p._inject_research({"messages": [{"role": "user", "content": "q"}]}, "query", "plan", sources)["messages"][0]["content"]
+assert "Research Methods & Limitations" in sysc_clean, "methods section instruction present"
+assert "ONLY the sources you actually" in sysc_clean, "cited-only bibliography instruction present"
+assert "Known problems" not in sysc_clean, "no problems block when there were no problems"
+sysc_prob = p._inject_research({"messages": [{"role": "user", "content": "q"}]}, "query", "plan", sources, blocked=["https://blocked.example"], blocked_reasons={"https://blocked.example": "it is in URL_DENY_LIST"}, fetch_problems=[("https://pay.example", "page returned almost no readable text")])["messages"][0]["content"]
+assert "Known problems" in sysc_prob, "problems block present when problems exist"
+assert "it is in URL_DENY_LIST" in sysc_prob, "blocked reason named"
+assert "page returned almost no readable text" in sysc_prob, "fetch problem named"
 print("_inject_research OK")
 
 # --- _url_allowed still guards internal hosts ---
