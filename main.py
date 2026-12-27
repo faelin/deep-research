@@ -1,7 +1,7 @@
 """
 title: Deep Research
 author: Harsh Vardhan Bhanot
-version: 3.12.3
+version: 3.12.4
 license: MIT
 description: >
     Deep-research TOGGLE for Open WebUI. Adds a "Deep Research" button to the
@@ -186,7 +186,7 @@ class Filter:
         if not engine:
             await self._status(
                 emit,
-                "Deep Research v3.12.0: no web search engine configured "
+                "Deep Research: no web search engine configured "
                 "(Admin → Web Search) — diag: " + (self._last_engine_diag or "(none)"),
                 done=True,
             )
@@ -553,15 +553,16 @@ class Filter:
         return out
 
     def _fallback_queries(self, query, n):
-        templates = [
-            "{q}",
-            "{q} comparison and rankings",
-            "{q} expert reviews",
-            "{q} latest data 2025 2026",
-            "{q} pros and cons",
-            "{q} criteria and methodology",
+        year = datetime.now().astimezone().year
+        queries = [
+            query,
+            f"{query} comparison and rankings",
+            f"{query} expert reviews",
+            f"{query} latest data {year - 1} {year}",
+            f"{query} pros and cons",
+            f"{query} criteria and methodology",
         ]
-        return [t.format(q=query) for t in templates[: max(1, n)]]
+        return queries[: max(1, n)]
 
     # ------------------------------------------------------------------
     # Open WebUI internal calls
