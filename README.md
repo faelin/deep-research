@@ -1,20 +1,30 @@
 # Deep Research for Open WebUI
 
-A toggle filter for [Open WebUI](https://github.com/open-webui/open-webui) that adds a **Deep Research** button to the chat input. Turn it on and your question goes through several rounds of reasoning, searching and reading before the model you have selected writes a cited report. Turn it off and chat behaves normally.
+A toggle filter for [Open WebUI](https://github.com/open-webui/open-webui) that adds a **Deep Research** button to the chat input. Turn it on and your question goes through several rounds of reasoning, searching, reading and reviewing before the model you have selected writes a cited report. Turn it off and chat behaves normally.
 
 It uses the web search engine and model connections you have already set up in Open WebUI, so there are no extra API keys.
+
+Current version: **3.18.0**. See [CHANGELOG.md](CHANGELOG.md) for the version-by-version history.
 
 ## How it works
 
 1. The model looks at what is known and what is missing, then picks the searches for this round. Its reasoning is shown in the chat status.
 2. Each query runs through Open WebUI's configured search engine.
-3. The full text of the top pages is fetched with Open WebUI's own page loader. If a page can't be loaded, its search snippet is used instead.
-4. This repeats until the model decides it has enough evidence or the round limit is reached.
-5. The numbered sources go into the prompt and are attached as clickable citations. Your selected model writes the report.
+3. The full text of the top pages is fetched with Open WebUI's own page loader. If a page can't be loaded, its search snippet is used instead. Paywalled or near-empty pages are detected and dropped rather than injected as evidence.
+4. Open WebUI citation-redirect links (`/go/v1/<token>`) are resolved back to their target URLs before the URL policy gate sees them, so allow/deny lists work on the real destination.
+5. Optionally, parallel reviewer subagents check each source for reliability and contradictions (when the server's native subagent system is available). Their findings are aggregated into the research digest.
+6. This repeats until the model decides it has enough evidence or the round limit is reached.
+7. The numbered sources go into the prompt and are attached as clickable citations. Your selected model writes the report, which closes with a cited-only bibliography and a Research Methods & Limitations section.
 
-The current date is added to the prompts so that words like "latest" and "this year" are not read against the model's training cutoff.
+The current date is added to the prompts so that words like "latest" and "this year" are not read against the model's training cutoff. Pressing Stop or deleting the chat ends the research.
 
-Pressing Stop or deleting the chat ends the research.
+### Security and robustness
+
+- **URL policy in one place.** A single `_url_block_reason` function implements the allow/deny lists; it gates fetching, collection *and* citation output, and is re-checked at every redirect hop.
+- **Prompt-injection fencing.** Engine-controlled text (search snippets, page content, subagent output) is fenced and marker-sanitized before it enters the prompt.
+- **SSRF defense in depth.** Deny lists and private-address guards protect outbound fetches and redirect probes.
+- **Failure isolation.** Each parallel task's failure reason is isolated (contextvar), one failing reviewer does not discard its siblings' findings, and errors the user cannot act on trigger silent fallbacks instead of polluting the report.
+- **Bounded everything.** Outbound timeouts (60 s fetch, 300 s completion, SSE stream deadline), a paywall/near-empty content detector, and character budgets on every stage keep a run finite and its prompt bounded.
 
 ## Requirements
 
@@ -24,7 +34,7 @@ Pressing Stop or deleting the chat ends the research.
 ## Install
 
 1. In Open WebUI, go to **Admin Panel > Functions** and create a new function.
-2. Paste in the contents of [`main.py`](main.py) and save.
+2. Paste in the contents of [`deep_research.py`](deep_research.py) and save.
 3. Enable the function, then either make it global or turn it on for specific models in the model settings.
 4. In a chat, switch on **Deep Research** and ask your question.
 
@@ -43,14 +53,32 @@ Edit these from the function's Valves.
 | `MAX_PAGES_TO_FETCH` | 10 | Pages read per round |
 | `CONTENT_CHAR_LIMIT` | 4000 | Characters kept from each page |
 | `TEMPERATURE` | 0.3 | Temperature for the planning calls |
+| `BYPASS_INTERNAL_FILTERS` | false | Pass the flag through to the search engine's own content filters |
+| `STRICT_MODEL` | false | Refuse to fall back to the chat model when the planning model fails |
+| `URL_ALLOW_LIST` | blank | Comma-separated host suffixes; when set, only these (and their subdomains) may be fetched or cited |
+| `URL_DENY_LIST` | blank | Comma-separated host suffixes; never fetched or cited |
+| `SUBAGENT_ENABLED` | true | Use the server's native subagent system for parallel source review when available |
+| `SUBAGENT_MAX` | 6 | Maximum reviewer subagents per run (clamped by the server's admin concurrency cap) |
+| `SUBAGENT_CONCURRENCY` | 3 | Reviewers running in parallel (clamped by the server's admin cap) |
+| `SUBAGENT_FAILURE_LIMIT` | 2 | Review failures tolerated before falling back to coordinator-only research |
+| `SUBAGENT_MODEL` | blank | Model for reviewers; blank inherits the chat model |
+| `SUMMARY_MODEL` | blank | Model for the compact-summary pass; blank inherits the chat model |
+| `SUMMARY_PROMPT` | built-in | Prompt for the compact summary; `{char_limit}` is replaced with the effective budget |
+| `SUMMARY_CHAR_LIMIT` | 2500 | Character budget for the compact summary (floor 200) |
+| `EVIDENCE_CHAR_BUDGET` | 20000 | Caps the total evidence digest injected into the prompt |
 
-At the defaults, a full run can put up to about 160,000 characters of page text into the prompt. For a local model with a small context window, lower `MAX_ITERATIONS`, `MAX_PAGES_TO_FETCH` or `CONTENT_CHAR_LIMIT`.
+At the defaults, a full run can put a large amount of page text into the prompt. For a local model with a small context window, lower `MAX_ITERATIONS`, `MAX_PAGES_TO_FETCH`, `CONTENT_CHAR_LIMIT` or `EVIDENCE_CHAR_BUDGET`.
 
 ## Troubleshooting
 
 - **"no web search engine configured"**: set an engine in the Web Search settings. The status message also lists what the filter found in each place it looked.
 - **"reasoning step returned nothing"**: the planning model failed or did not return valid JSON. The filter carries on with template queries, but results are usually better with a different `MODEL`.
 - **"Open WebUI internals not found"**: this version of Open WebUI has moved the internal functions the filter relies on.
+
+## Development
+
+- `python3 smoke_test.py` — offline test suite covering the planning, URL policy, fetching and report paths.
+- `python3 build_bundle.py deep_research.py` — regenerates the importable `deep_research.json` bundle from the source. Both files are generated locally and intentionally untracked (see `.gitignore`); rebuild the bundle after every change to `deep_research.py`. Use `--check` in CI to verify the bundle is up to date.
 
 ## License
 
