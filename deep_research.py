@@ -3,6 +3,7 @@ title: Deep Research
 author: Faelin Landy
 version: 3.18.0
 license: MIT
+summary: Prepare a detailed report on your chosen subject
 description: >
     Deep-research TOGGLE for Open WebUI. Adds a "Deep Research" button to the
     chat input. When ON, it reuses Open WebUI's own configured Web Search engine
