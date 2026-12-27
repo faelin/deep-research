@@ -1,64 +1,7 @@
 """
 title: Deep Research
-<<<<<<< HEAD
-author: Harsh Vardhan Bhanot
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-version: 3.12.4
-=======
-version: 3.13.0
->>>>>>> 322b333 (chore: bump version to 3.13.0 and fix version drift in status string)
-=======
-version: 3.14.0
->>>>>>> 962e9a5 (deep_research: bump version to 3.14.0)
-=======
-version: 3.15.0
->>>>>>> eaa2ae6 (Bump plugin version to 3.15.0 for the summary-valve and admin-limit feature set)
-=======
-version: 3.16.0
->>>>>>> 1df39d9 (feat: bubble subagent errors to coordinator via circuit breaker and silent fallback)
-=======
-version: 3.17.0
->>>>>>> d19b04c (v3.17.0: instance-method host filters, SSRF-limits comment, corrected valve docs, breaker cleanup, fetch/complete timeouts)
-=======
 author: Faelin Landy
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
-version: 3.17.1
->>>>>>> 69908e8 (v3.17.1: SSE stream timeout labeled correctly; drop dead code; document fail-open stop watch)
-=======
-version: 3.17.2
->>>>>>> a3bb90c (v3.17.2: URL allow/deny lists gate collection and citations, not just fetching)
-=======
-version: 3.17.3
->>>>>>> 0a51b8a (v3.17.3: surface skipped search-result URLs individually (first 5, then count))
-=======
-version: 3.17.4
->>>>>>> bbb4ed2 (feat: EVIDENCE_CHAR_BUDGET valve caps the digest; cap shown past-queries (v3.17.4))
-=======
-version: 3.17.5
->>>>>>> 875934e (chore: bump version to 3.17.5)
-=======
-version: 3.17.6
->>>>>>> b6fce13 (chore: bump version to 3.17.6)
-=======
-version: 3.17.7
->>>>>>> abc32ae (chore: bump version to 3.17.7)
-=======
-version: 3.17.8
->>>>>>> 9a3927f (fix: pre-check URL policy before any outbound redirect-probe request)
-=======
 version: 3.18.0
->>>>>>> a02bd54 (feat: close the report with a cited-only bibliography and a methods/limitations section)
 license: MIT
 description: >
     Deep-research TOGGLE for Open WebUI. Adds a "Deep Research" button to the
@@ -497,19 +440,7 @@ class Filter:
         if not engine:
             await self._status(
                 emit,
-<<<<<<< HEAD
-<<<<<<< HEAD
-<<<<<<< HEAD
                 "Deep Research: no web search engine configured "
-=======
-                "Deep Research v3.13.0: no web search engine configured "
->>>>>>> 322b333 (chore: bump version to 3.13.0 and fix version drift in status string)
-=======
-                "Deep Research v3.14.0: no web search engine configured "
->>>>>>> 962e9a5 (deep_research: bump version to 3.14.0)
-=======
-                "Deep Research: no web search engine configured "
->>>>>>> 1df39d9 (feat: bubble subagent errors to coordinator via circuit breaker and silent fallback)
                 "(Admin → Web Search) — diag: " + (self._last_engine_diag or "(none)"),
                 done=True,
             )
@@ -2251,4 +2182,3 @@ class Filter:
                     "data": {"description": description, "done": done},
                 }
             )
-
